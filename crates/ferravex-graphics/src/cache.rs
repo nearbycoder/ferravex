@@ -9,6 +9,20 @@ pub struct MeshId {
 struct Entry {
     mesh: Mesh,
     bounds: Bounds,
+    unit_normals: bool,
+}
+impl Entry {
+    fn new(mesh: Mesh, bounds: Bounds) -> Self {
+        let unit_normals = mesh
+            .vertices
+            .iter()
+            .all(|v| (v.normal.length_squared() - 1.0).abs() <= 1.0e-4);
+        Self {
+            mesh,
+            bounds,
+            unit_normals,
+        }
+    }
 }
 struct Slot {
     generation: u64,
@@ -33,7 +47,7 @@ impl MeshCache {
     }
     pub fn insert(&mut self, mesh: Mesh) -> Result<MeshId, MeshError> {
         let bounds = mesh.validate()?;
-        let entry = Some(Entry { mesh, bounds });
+        let entry = Some(Entry::new(mesh, bounds));
         let id = if let Some(index) = self.free.pop() {
             let slot = &mut self.slots[index as usize];
             slot.entry = entry;
@@ -61,6 +75,10 @@ impl MeshCache {
     pub fn bounds(&self, id: MeshId) -> Option<Bounds> {
         self.entry(id).map(|entry| entry.bounds)
     }
+    pub(crate) fn mesh_entry(&self, id: MeshId) -> Option<(&Mesh, Bounds, bool)> {
+        self.entry(id)
+            .map(|entry| (&entry.mesh, entry.bounds, entry.unit_normals))
+    }
     fn entry(&self, id: MeshId) -> Option<&Entry> {
         let slot = self.slots.get(id.index as usize)?;
         if slot.generation != id.generation {
@@ -77,7 +95,7 @@ impl MeshCache {
         if slot.generation != id.generation || slot.entry.is_none() {
             return Ok(false);
         }
-        slot.entry = Some(Entry { mesh, bounds });
+        slot.entry = Some(Entry::new(mesh, bounds));
         Ok(true)
     }
     pub fn remove(&mut self, id: MeshId) -> Option<Mesh> {

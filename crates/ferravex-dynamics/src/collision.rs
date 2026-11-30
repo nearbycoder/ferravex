@@ -107,12 +107,21 @@ pub(crate) fn contact<const D: usize>(
     match (a, b) {
         (Shape::Ball { radius: ra }, Shape::Ball { radius: rb }) => {
             let delta = sub(pb, pa);
-            let distance = length(delta);
-            if distance > ra + rb + margin {
+            let limit = ra + rb + margin;
+            let dist_sq = dot(delta, delta);
+            if dist_sq > limit * limit {
+                return None;
+            }
+            let distance = dist_sq.sqrt();
+            if distance > limit {
                 return None;
             }
             Some(Manifold {
-                normal: normalize(delta).unwrap_or_else(|| unit(0, 1.)),
+                normal: if distance > 1e-8 {
+                    mul(delta, distance.recip())
+                } else {
+                    unit(0, 1.)
+                },
                 penetration: (ra + rb - distance).max(0.),
             })
         }
@@ -156,8 +165,13 @@ fn ball_box<const D: usize>(
     let local = sub(p, center);
     let nearest = std::array::from_fn(|i| local[i].clamp(-half[i], half[i]));
     let toward_box = sub(nearest, local);
-    let distance = length(toward_box);
-    if distance > radius + margin {
+    let limit = radius + margin;
+    let dist_sq = dot(toward_box, toward_box);
+    if dist_sq > limit * limit {
+        return None;
+    }
+    let distance = dist_sq.sqrt();
+    if distance > limit {
         return None;
     }
     if distance > 1e-7 {

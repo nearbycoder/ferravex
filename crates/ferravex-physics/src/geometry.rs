@@ -57,10 +57,10 @@ pub(crate) fn bounds(shape: Shape, p: Vec3, q: Quat) -> Bounds {
         max: center + h + Vec3::ONE * MARGIN,
     }
 }
-/// Signed distance and outward normal for the supported convex shapes.
-pub(crate) fn distance(shape: Shape, p: Vec3, q: Quat, point: Vec3, planar: bool) -> (f32, Vec3) {
-    let v = q.conjugate() * (point - p);
-    let (d, n) = match shape {
+/// Signed distance and outward normal in the shape's local space.
+#[inline]
+fn distance_local(shape: Shape, v: Vec3, planar: bool) -> (f32, Vec3) {
+    match shape {
         Shape::Ball(r) => {
             let length = v.length();
             (length - r, v.try_normalize().unwrap_or(Vec3::Y))
@@ -131,7 +131,12 @@ pub(crate) fn distance(shape: Shape, p: Vec3, q: Quat, point: Vec3, planar: bool
                 (cap, Vec3::Y * if v.y < 0. { -1. } else { 1. })
             }
         }
-    };
+    }
+}
+/// Signed distance and outward normal for the supported convex shapes.
+pub(crate) fn distance(shape: Shape, p: Vec3, q: Quat, point: Vec3, planar: bool) -> (f32, Vec3) {
+    let v = q.conjugate() * (point - p);
+    let (d, n) = distance_local(shape, v, planar);
     (d, q * n)
 }
 /// Sphere sweep against a convex shape. Conservative advancement uses the signed
@@ -435,14 +440,6 @@ pub(crate) fn sweep_box(
         target.rotation * Vec3::Y,
         target.rotation * Vec3::Z,
     ];
-    let mut axes = [Vec3::ZERO; 15];
-    axes[..3].copy_from_slice(&a);
-    axes[3..6].copy_from_slice(&b);
-    for i in 0..3 {
-        for j in 0..3 {
-            axes[6 + i * 3 + j] = a[i].cross(b[j]);
-        }
-    }
     let delta = end - start;
     let center = start - target.position;
     let mut entry = 0_f32;
@@ -451,16 +448,16 @@ pub(crate) fn sweep_box(
     let mut overlapping = true;
     let mut penetration = f32::INFINITY;
     let mut overlap_normal = Vec3::ZERO;
-    for axis in axes {
+    let mut test_axis = |axis: Vec3| -> bool {
         let Some(n) = axis.try_normalize() else {
-            continue;
+            return true;
         };
         if target.planar && n.z.abs() > 0.5 {
-            continue;
+            return true;
         }
-        let radius = (0..3)
-            .map(|i| half[i] * a[i].dot(n).abs() + target_half[i] * b[i].dot(n).abs())
-            .sum::<f32>();
+        let radius = (half.x * a[0].dot(n).abs() + target_half.x * b[0].dot(n).abs())
+            + (half.y * a[1].dot(n).abs() + target_half.y * b[1].dot(n).abs())
+            + (half.z * a[2].dot(n).abs() + target_half.z * b[2].dot(n).abs());
         let distance = center.dot(n);
         let speed = delta.dot(n);
         overlapping &= distance.abs() <= radius;
@@ -469,10 +466,7 @@ pub(crate) fn sweep_box(
             overlap_normal = if distance >= 0. { n } else { -n };
         }
         if speed.abs() < 1e-9 {
-            if distance.abs() > radius {
-                return None;
-            }
-            continue;
+            return distance.abs() <= radius;
         }
         let t1 = (-radius - distance) / speed;
         let t2 = (radius - distance) / speed;
@@ -483,8 +477,23 @@ pub(crate) fn sweep_box(
             normal = if distance + speed * near >= 0. { n } else { -n };
         }
         exit = exit.min(far);
-        if entry > exit {
+        entry <= exit
+    };
+    for axis in a {
+        if !test_axis(axis) {
             return None;
+        }
+    }
+    for axis in b {
+        if !test_axis(axis) {
+            return None;
+        }
+    }
+    for ai in a {
+        for bj in b {
+            if !test_axis(ai.cross(bj)) {
+                return None;
+            }
         }
     }
     if overlapping {

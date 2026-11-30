@@ -144,20 +144,11 @@ impl Delta {
     ///     Err(DeltaError::LengthMismatch { base: 1, next: 0 }));
     /// ```
     pub fn encoded_len(base: &[u8], next: &[u8]) -> Result<usize, DeltaError> {
-        if base.len() != next.len() {
-            return Err(DeltaError::LengthMismatch {
-                base: base.len(),
-                next: next.len(),
-            });
-        }
-        if next.len() > MAX_SNAPSHOT_BYTES {
-            return Err(DeltaError::SnapshotTooLarge {
-                len: next.len(),
-                max: MAX_SNAPSHOT_BYTES,
-            });
-        }
-        let changes = base.iter().zip(next).filter(|(a, b)| a != b).count();
-        Ok(3 + (changes * 3).min(next.len()))
+        validate_snapshot_pair(base, next)?;
+        let len = next.len();
+        let dense_limit = len.div_ceil(3);
+        let changes = count_changes_capped(base, next, dense_limit);
+        Ok(3 + (changes * 3).min(len))
     }
 
     /// Encode just [`Delta::bytes`] into a caller slice, returning its written
@@ -206,8 +197,8 @@ impl Delta {
     ) -> Result<(), DeltaError> {
         let required = Self::encoded_len(base, next)?;
         check_capacity(required, self.bytes.capacity())?;
-        self.bytes.resize(required, 0);
-        encode_validated(base, next, &mut self.bytes);
+        self.bytes.clear();
+        encode_into_vec(base, next, required, &mut self.bytes);
         self.base_tick = base_tick;
         self.tick = tick;
         Ok(())
@@ -220,8 +211,8 @@ impl Delta {
         next: &[u8],
     ) -> Result<Self, ProtocolError> {
         let required = Self::encoded_len(base, next).map_err(|_| ProtocolError::Invalid)?;
-        let mut bytes = vec![0; required];
-        encode_validated(base, next, &mut bytes);
+        let mut bytes = Vec::with_capacity(required);
+        encode_into_vec(base, next, required, &mut bytes);
         Ok(Self {
             base_tick,
             tick,
@@ -366,23 +357,139 @@ fn check_capacity(required: usize, available: usize) -> Result<(), DeltaError> {
     }
 }
 
-// Only called after size planning. The exact output length also selects the
-// original strictly-smaller sparse representation, including dense empty data.
+fn validate_snapshot_pair(base: &[u8], next: &[u8]) -> Result<(), DeltaError> {
+    if base.len() != next.len() {
+        return Err(DeltaError::LengthMismatch {
+            base: base.len(),
+            next: next.len(),
+        });
+    }
+    if next.len() > MAX_SNAPSHOT_BYTES {
+        return Err(DeltaError::SnapshotTooLarge {
+            len: next.len(),
+            max: MAX_SNAPSHOT_BYTES,
+        });
+    }
+    Ok(())
+}
+
+/// Counts differing bytes up to `cap`, comparing 8 bytes per word with SWAR popcount.
+#[inline]
+fn count_changes_capped(base: &[u8], next: &[u8], cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    let mut changes = 0_usize;
+    let a_chunks = base.chunks_exact(8);
+    let b_chunks = next.chunks_exact(8);
+    let a_rem = a_chunks.remainder();
+    let b_rem = b_chunks.remainder();
+    for (ac, bc) in a_chunks.zip(b_chunks) {
+        let diff = u64::from_ne_bytes([ac[0], ac[1], ac[2], ac[3], ac[4], ac[5], ac[6], ac[7]])
+            ^ u64::from_ne_bytes([bc[0], bc[1], bc[2], bc[3], bc[4], bc[5], bc[6], bc[7]]);
+        if diff != 0 {
+            let d = diff | (diff >> 4);
+            let d = d | (d >> 2);
+            let d = (d | (d >> 1)) & 0x0101_0101_0101_0101;
+            changes += d.count_ones() as usize;
+            if changes >= cap {
+                return cap;
+            }
+        }
+    }
+    for (&a, &b) in a_rem.iter().zip(b_rem) {
+        changes += usize::from(a != b);
+    }
+    changes.min(cap)
+}
+
+/// Word-wise sparse/dense encoder into an already-sized destination slice.
+#[inline]
 fn encode_validated(base: &[u8], next: &[u8], destination: &mut [u8]) {
     let sparse = destination.len() - 3 < next.len();
     destination[..2].copy_from_slice(&(next.len() as u16).to_le_bytes());
     destination[2] = u8::from(sparse);
-    if sparse {
-        let mut offset = 3;
-        for (index, (&a, &b)) in base.iter().zip(next).enumerate() {
-            if a != b {
-                destination[offset..offset + 2].copy_from_slice(&(index as u16).to_le_bytes());
-                destination[offset + 2] = b;
+    if !sparse {
+        destination[3..].copy_from_slice(next);
+        return;
+    }
+    if destination.len() == 3 {
+        return;
+    }
+    let mut offset = 3_usize;
+    let mut index = 0_usize;
+    let a_chunks = base.chunks_exact(8);
+    let b_chunks = next.chunks_exact(8);
+    let a_rem = a_chunks.remainder();
+    let b_rem = b_chunks.remainder();
+    for (ac, bc) in a_chunks.zip(b_chunks) {
+        let diff = u64::from_le_bytes([ac[0], ac[1], ac[2], ac[3], ac[4], ac[5], ac[6], ac[7]])
+            ^ u64::from_le_bytes([bc[0], bc[1], bc[2], bc[3], bc[4], bc[5], bc[6], bc[7]]);
+        if diff != 0 {
+            let d = diff | (diff >> 4);
+            let d = d | (d >> 2);
+            let mut mask = (d | (d >> 1)) & 0x0101_0101_0101_0101;
+            while mask != 0 {
+                let lane = (mask.trailing_zeros() >> 3) as usize;
+                mask &= mask - 1;
+                let le = ((index + lane) as u16).to_le_bytes();
+                destination[offset] = le[0];
+                destination[offset + 1] = le[1];
+                destination[offset + 2] = bc[lane];
                 offset += 3;
             }
         }
-    } else {
-        destination[3..].copy_from_slice(next);
+        index += 8;
+    }
+    for (lane, (&a, &b)) in a_rem.iter().zip(b_rem).enumerate() {
+        if a != b {
+            let le = ((index + lane) as u16).to_le_bytes();
+            destination[offset] = le[0];
+            destination[offset + 1] = le[1];
+            destination[offset + 2] = b;
+            offset += 3;
+        }
+    }
+}
+
+#[inline]
+fn encode_into_vec(base: &[u8], next: &[u8], required: usize, out: &mut Vec<u8>) {
+    let sparse = required - 3 < next.len();
+    out.extend_from_slice(&(next.len() as u16).to_le_bytes());
+    out.push(u8::from(sparse));
+    if !sparse {
+        out.extend_from_slice(next);
+        return;
+    }
+    if required == 3 {
+        return;
+    }
+    let mut index = 0_usize;
+    let a_chunks = base.chunks_exact(8);
+    let b_chunks = next.chunks_exact(8);
+    let a_rem = a_chunks.remainder();
+    let b_rem = b_chunks.remainder();
+    for (ac, bc) in a_chunks.zip(b_chunks) {
+        let diff = u64::from_le_bytes([ac[0], ac[1], ac[2], ac[3], ac[4], ac[5], ac[6], ac[7]])
+            ^ u64::from_le_bytes([bc[0], bc[1], bc[2], bc[3], bc[4], bc[5], bc[6], bc[7]]);
+        if diff != 0 {
+            let d = diff | (diff >> 4);
+            let d = d | (d >> 2);
+            let mut mask = (d | (d >> 1)) & 0x0101_0101_0101_0101;
+            while mask != 0 {
+                let lane = (mask.trailing_zeros() >> 3) as usize;
+                mask &= mask - 1;
+                let le = ((index + lane) as u16).to_le_bytes();
+                out.extend_from_slice(&[le[0], le[1], bc[lane]]);
+            }
+        }
+        index += 8;
+    }
+    for (lane, (&a, &b)) in a_rem.iter().zip(b_rem).enumerate() {
+        if a != b {
+            let le = ((index + lane) as u16).to_le_bytes();
+            out.extend_from_slice(&[le[0], le[1], b]);
+        }
     }
 }
 /// Centimeter precision for a fixed world range; invalid or out-of-range values fail explicitly.

@@ -498,25 +498,49 @@ impl State {
         self.eye = None;
     }
     fn push(&mut self, vertices: impl IntoIterator<Item = (Vec3, Vec3, Color)>, model: Mat4) {
+        let iter = vertices.into_iter();
+        let (lower, _) = iter.size_hint();
+        if lower > 0 {
+            self.vertices.reserve(lower);
+        }
         let start = self.vertices.len() as u32;
-        let normal_matrix = if self.lighting.is_some() {
-            model
+        let apply_look = self
+            .world_colors
+            .then(|| self.look_override.unwrap_or(self.look))
+            .filter(|&look| look != ferravex_graphics::Look::Authored);
+        if let Some(lighting) = self.lighting {
+            let normal_matrix = model
                 .try_inverse()
                 .map(|m| m.transpose())
-                .unwrap_or(Mat4::IDENTITY)
+                .unwrap_or(Mat4::IDENTITY);
+            let mat = self.matrix;
+            for (p, n, mut c) in iter {
+                let p = model.transform_point3(p);
+                c = lighting.shade_vertex(p, normal_matrix.transform_vector3(n), c);
+                if let Some(look) = apply_look {
+                    c = look.shade(c);
+                }
+                let v = mat.x_axis * p.x + mat.y_axis * p.y + mat.z_axis * p.z + mat.w_axis;
+                self.vertices.push([v.x, v.y, v.z, v.w, c.r, c.g, c.b, c.a]);
+            }
         } else {
-            Mat4::IDENTITY
-        };
-        for (p, n, mut c) in vertices {
-            let p = model.transform_point3(p);
-            if let Some(l) = self.lighting {
-                c = l.shade_vertex(p, normal_matrix.transform_vector3(n), c);
+            let mvp = if model == Mat4::IDENTITY {
+                self.matrix
+            } else {
+                self.matrix * model
+            };
+            if let Some(look) = apply_look {
+                for (p, _, c) in iter {
+                    let c = look.shade(c);
+                    let v = mvp.x_axis * p.x + mvp.y_axis * p.y + mvp.z_axis * p.z + mvp.w_axis;
+                    self.vertices.push([v.x, v.y, v.z, v.w, c.r, c.g, c.b, c.a]);
+                }
+            } else {
+                for (p, _, c) in iter {
+                    let v = mvp.x_axis * p.x + mvp.y_axis * p.y + mvp.z_axis * p.z + mvp.w_axis;
+                    self.vertices.push([v.x, v.y, v.z, v.w, c.r, c.g, c.b, c.a]);
+                }
             }
-            if self.world_colors {
-                c = self.look_override.unwrap_or(self.look).shade(c);
-            }
-            let v = self.matrix * p.extend(1.);
-            self.vertices.push([v.x, v.y, v.z, v.w, c.r, c.g, c.b, c.a]);
         }
         let count = self.vertices.len() as u32 - start;
         if count == 0 {

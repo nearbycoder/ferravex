@@ -296,6 +296,7 @@ impl<B: Access> World<B> {
             return Ok(());
         }
         self.settings = settings;
+        self.sleep_cache = None;
         for (_, j) in self.joints.iter_mut() {
             j.cache.fill(crate::joints::CachedRow::default());
             j.dt = 0.;
@@ -381,6 +382,10 @@ impl<B: Access> World<B> {
                     min: bounds.min - Vec3::splat(breaking),
                     max: bounds.max + Vec3::splat(breaking),
                 },
+                membership: c.membership,
+                filter: c.filter,
+                kind: b.kind,
+                sensor: c.sensor,
             });
         }
         self.proxies.sort_unstable_by(|a, b| {
@@ -390,17 +395,30 @@ impl<B: Access> World<B> {
                 .total_cmp(&b.bounds.min.x)
                 .then(a.collider.cmp(&b.collider))
         });
+        let has_disabled = !self.disabled_joint_pairs.is_empty();
         for i in 0..self.proxies.len() {
+            let x = self.proxies[i];
             for j in i + 1..self.proxies.len() {
-                let x = self.proxies[i];
                 let y = self.proxies[j];
                 if y.bounds.min.x > x.bounds.max.x {
                     break;
                 }
-                if x.body == y.body || self.joint_contacts_disabled(x.body, y.body) {
+                if x.bounds.min.y > y.bounds.max.y
+                    || x.bounds.max.y < y.bounds.min.y
+                    || x.bounds.min.z > y.bounds.max.z
+                    || x.bounds.max.z < y.bounds.min.z
+                {
                     continue;
                 }
-                if !x.bounds.intersects(y.bounds) {
+                if x.body == y.body || x.membership & y.filter == 0 || y.membership & x.filter == 0
+                {
+                    continue;
+                }
+                let sensor = x.sensor || y.sensor;
+                if x.kind != Kind::Dynamic && y.kind != Kind::Dynamic && !sensor {
+                    continue;
+                }
+                if has_disabled && self.joint_contacts_disabled(x.body, y.body) {
                     continue;
                 }
                 // Canonical collider ordering keeps normals, anchors and impulse signs stable.
@@ -411,15 +429,8 @@ impl<B: Access> World<B> {
                 };
                 let ca = &self.colliders[pa.collider];
                 let cb = &self.colliders[pb.collider];
-                if ca.membership & cb.filter == 0 || cb.membership & ca.filter == 0 {
-                    continue;
-                }
                 let a = self.bodies[pa.body].core();
                 let b = self.bodies[pb.body].core();
-                let sensor = ca.sensor || cb.sensor;
-                if a.kind != Kind::Dynamic && b.kind != Kind::Dynamic && !sensor {
-                    continue;
-                }
                 stats.broadphase_pairs += 1;
                 let key = (pa.collider, pb.collider);
                 let revisions = [a.revision, b.revision, ca.revision, cb.revision];

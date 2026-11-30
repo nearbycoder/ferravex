@@ -6,7 +6,7 @@ struct Slot<const D: usize> {
 }
 #[derive(Clone, Copy)]
 struct Proxy<const D: usize> {
-    index: usize,
+    index: u32,
     min: [f32; D],
     max: [f32; D],
 }
@@ -36,7 +36,7 @@ pub struct PhysicsWorld<const D: usize> {
     free: Vec<usize>,
     len: usize,
     proxies: Vec<Proxy<D>>,
-    pairs: Vec<(usize, usize)>,
+    pairs: Vec<u64>,
     backup: Vec<Motion<D>>,
     contacts: Vec<Contact<D>>,
     next_contacts: Vec<Contact<D>>,
@@ -193,7 +193,9 @@ impl<const D: usize> PhysicsWorld<D> {
         }
         self.backup.clear();
         for (index, slot) in self.slots.iter().enumerate() {
-            if let Some(body) = &slot.body {
+            if let Some(body) = &slot.body
+                && body.desc.kind != BodyKind::Static
+            {
                 self.backup.push(Motion {
                     index,
                     position: body.desc.position,
@@ -216,14 +218,16 @@ impl<const D: usize> PhysicsWorld<D> {
             bodies: self.len,
             ..StepStats::default()
         };
+        let mut any_ccd = false;
         for slot in &mut self.slots {
             let Some(body) = &mut slot.body else {
                 continue;
             };
-            if body.inv_mass() > 0. {
+            let inv_mass = body.inv_mass();
+            if inv_mass > 0. {
                 let acceleration = add(
                     mul(self.config.gravity, body.desc.gravity_scale),
-                    mul(body.force, body.inv_mass()),
+                    mul(body.force, inv_mass),
                 );
                 body.desc.velocity = mul(
                     add(body.desc.velocity, mul(acceleration, dt)),
@@ -233,98 +237,108 @@ impl<const D: usize> PhysicsWorld<D> {
             if !valid(body.desc.velocity) {
                 return Err(PhysicsError::NumericalLimit);
             }
-            if body.desc.kind != BodyKind::Static
-                && !(body.desc.ccd
-                    && body.inv_mass() > 0.
+            if body.desc.kind != BodyKind::Static {
+                if body.desc.ccd
+                    && inv_mass > 0.
                     && matches!(body.desc.shape, Shape::Ball { .. })
-                    && !body.desc.sensor)
-            {
-                body.desc.position = add(body.desc.position, mul(body.desc.velocity, dt));
-            }
-        }
-        for index in 0..self.slots.len() {
-            let Some(body) = self.slots[index].body.as_ref() else {
-                continue;
-            };
-            if !body.desc.ccd || body.desc.sensor || body.inv_mass() == 0. {
-                continue;
-            }
-            let Shape::Ball { radius } = body.desc.shape else {
-                continue;
-            };
-            let desc = body.desc;
-            let mut p = desc.position;
-            let mut v = desc.velocity;
-            let mut remaining = dt;
-            let skin = self.config.contact_slop * 0.2;
-            for _ in 0..self.config.ccd_iterations {
-                let displacement = mul(v, remaining);
-                let distance = length(displacement);
-                if distance < 1e-8 {
-                    remaining = 0.;
-                    break;
-                }
-                let direction = mul(displacement, distance.recip());
-                let filter = QueryFilter {
-                    exclude: Some(self.handle(index)),
-                    layers: desc.layers,
-                    only_static: true,
-                    ..QueryFilter::default()
-                };
-                let Some(hit) = self.cast_ball(p, radius, direction, distance, filter) else {
-                    p = add(p, displacement);
-                    remaining = 0.;
-                    break;
-                };
-                stats.ccd_impacts += 1;
-                p = add(p, mul(direction, (hit.distance - skin).max(0.)));
-                let target = self.body(hit.body).unwrap();
-                let normal_speed = dot(v, hit.normal);
-                if normal_speed < 0. {
-                    let bounce = if normal_speed < -1. {
-                        desc.restitution.max(target.desc.restitution)
-                    } else {
-                        0.
-                    };
-                    let normal_change = -(1. + bounce) * normal_speed;
-                    v = add(v, mul(hit.normal, normal_change));
-                    let tangent = sub(v, mul(hit.normal, dot(v, hit.normal)));
-                    let tangent_speed = length(tangent);
-                    if tangent_speed > 1e-8 {
-                        let friction = (desc.friction * target.desc.friction).sqrt();
-                        v = sub(
-                            v,
-                            mul(tangent, (friction * normal_change / tangent_speed).min(1.)),
-                        );
+                    && !body.desc.sensor
+                {
+                    any_ccd = true;
+                } else {
+                    body.desc.position = add(body.desc.position, mul(body.desc.velocity, dt));
+                    if !valid(body.desc.position) {
+                        return Err(PhysicsError::NumericalLimit);
                     }
                 }
-                remaining *= 1. - (hit.distance / distance).clamp(0., 1.);
-                // A body initially embedded in terrain is left for the discrete
-                // penetration solver; repeated zero-time impacts cannot loop.
-                if hit.distance < skin && dot(v, hit.normal) <= 1e-6 {
-                    break;
-                }
+            } else if !valid(body.desc.position) {
+                return Err(PhysicsError::NumericalLimit);
             }
-            if remaining > 1e-8 {
-                stats.ccd_budget_stops += 1;
-            }
-            let body = self.slots[index].body.as_mut().unwrap();
-            body.desc.position = p;
-            body.desc.velocity = v;
         }
-        if self
-            .slots
-            .iter()
-            .filter_map(|s| s.body.as_ref())
-            .any(|b| !valid(b.desc.position))
-        {
-            return Err(PhysicsError::NumericalLimit);
+        if any_ccd {
+            for index in 0..self.slots.len() {
+                let Some(body) = self.slots[index].body.as_ref() else {
+                    continue;
+                };
+                if !body.desc.ccd || body.desc.sensor || body.inv_mass() == 0. {
+                    continue;
+                }
+                let Shape::Ball { radius } = body.desc.shape else {
+                    continue;
+                };
+                let desc = body.desc;
+                let mut p = desc.position;
+                let mut v = desc.velocity;
+                let mut remaining = dt;
+                let skin = self.config.contact_slop * 0.2;
+                for _ in 0..self.config.ccd_iterations {
+                    let displacement = mul(v, remaining);
+                    let distance = length(displacement);
+                    if distance < 1e-8 {
+                        remaining = 0.;
+                        break;
+                    }
+                    let direction = mul(displacement, distance.recip());
+                    let filter = QueryFilter {
+                        exclude: Some(self.handle(index)),
+                        layers: desc.layers,
+                        only_static: true,
+                        ..QueryFilter::default()
+                    };
+                    let Some(hit) = self.cast_ball(p, radius, direction, distance, filter) else {
+                        p = add(p, displacement);
+                        remaining = 0.;
+                        break;
+                    };
+                    stats.ccd_impacts += 1;
+                    p = add(p, mul(direction, (hit.distance - skin).max(0.)));
+                    let target = self.body(hit.body).unwrap();
+                    let normal_speed = dot(v, hit.normal);
+                    if normal_speed < 0. {
+                        let bounce = if normal_speed < -1. {
+                            desc.restitution.max(target.desc.restitution)
+                        } else {
+                            0.
+                        };
+                        let normal_change = -(1. + bounce) * normal_speed;
+                        v = add(v, mul(hit.normal, normal_change));
+                        let tangent = sub(v, mul(hit.normal, dot(v, hit.normal)));
+                        let tangent_speed = length(tangent);
+                        if tangent_speed > 1e-8 {
+                            let friction = (desc.friction * target.desc.friction).sqrt();
+                            v = sub(
+                                v,
+                                mul(tangent, (friction * normal_change / tangent_speed).min(1.)),
+                            );
+                        }
+                    }
+                    remaining *= 1. - (hit.distance / distance).clamp(0., 1.);
+                    // A body initially embedded in terrain is left for the discrete
+                    // penetration solver; repeated zero-time impacts cannot loop.
+                    if hit.distance < skin && dot(v, hit.normal) <= 1e-6 {
+                        break;
+                    }
+                }
+                if remaining > 1e-8 {
+                    stats.ccd_budget_stops += 1;
+                }
+                if !valid(p) {
+                    return Err(PhysicsError::NumericalLimit);
+                }
+                let body = self.slots[index].body.as_mut().unwrap();
+                body.desc.position = p;
+                body.desc.velocity = v;
+            }
         }
         self.broadphase(&mut stats)?;
         let margin = self.config.contact_slop * 2.;
+        let slop = self.config.contact_slop;
         // Sequential impulses plus iterative mass-weighted penetration correction.
+        // Stop early when an entire pass produces zero pose or velocity updates.
         for _ in 0..self.config.solver_iterations {
-            for &(a, b) in &self.pairs {
+            let mut changed = false;
+            for &packed in &self.pairs {
+                let a = (packed >> 32) as usize;
+                let b = (packed as u32) as usize;
                 let (left, right) = self.slots.split_at_mut(b);
                 let a = left[a].body.as_mut().unwrap();
                 let b = right[0].body.as_mut().unwrap();
@@ -340,42 +354,49 @@ impl<const D: usize> PhysicsWorld<D> {
                 ) else {
                     continue;
                 };
-                solve(a, b, m, self.config.contact_slop);
+                if solve(a, b, m, slop) {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
             }
         }
-        if self
-            .slots
-            .iter()
-            .filter_map(|s| s.body.as_ref())
-            .any(|b| !valid(b.desc.position) || !valid(b.desc.velocity))
-        {
+        if self.slots.iter().filter_map(|s| s.body.as_ref()).any(|b| {
+            b.desc.kind != BodyKind::Static && (!valid(b.desc.position) || !valid(b.desc.velocity))
+        }) {
             return Err(PhysicsError::NumericalLimit);
         }
         self.next_contacts.clear();
-        for &(a, b) in &self.pairs {
+        for &packed in &self.pairs {
+            let a = (packed >> 32) as usize;
+            let b = (packed as u32) as usize;
             let aa = self.slots[a].body.as_ref().unwrap();
             let bb = self.slots[b].body.as_ref().unwrap();
+            let is_sensor = aa.desc.sensor || bb.desc.sensor;
             if let Some(m) = contact(
                 aa.desc.shape,
                 aa.desc.position,
                 bb.desc.shape,
                 bb.desc.position,
-                if aa.desc.sensor || bb.desc.sensor {
-                    0.
-                } else {
-                    margin
-                },
+                if is_sensor { 0. } else { margin },
             ) {
                 self.next_contacts.push(Contact {
                     a: self.handle(a),
                     b: self.handle(b),
                     normal: m.normal,
                     penetration: m.penetration,
-                    sensor: aa.desc.sensor || bb.desc.sensor,
+                    sensor: is_sensor,
                 });
             }
         }
-        self.next_contacts.sort_unstable_by_key(|c| (c.a, c.b));
+        // `self.pairs` is sorted by `(a_index, b_index)` and `BodyHandle` orders by
+        // `index` first, so `self.next_contacts` is already sorted by `(c.a, c.b)`.
+        debug_assert!(
+            self.next_contacts
+                .windows(2)
+                .all(|w| (w[0].a, w[0].b) <= (w[1].a, w[1].b))
+        );
         self.events.clear();
         self.events.append(&mut self.pending_stops);
         let mut old = 0;
@@ -421,11 +442,18 @@ impl<const D: usize> PhysicsWorld<D> {
         self.proxies.clear();
         self.pairs.clear();
         let margin = self.config.contact_slop * 2.;
+        let mut sum = [0.; D];
+        let mut squared = [0.; D];
         for (index, slot) in self.slots.iter().enumerate() {
             if let Some(b) = &slot.body {
                 let half = b.desc.shape.half().map(|v| v + margin);
+                for axis in 0..D {
+                    let c = b.desc.position[axis];
+                    sum[axis] += c;
+                    squared[axis] += c * c;
+                }
                 self.proxies.push(Proxy {
-                    index,
+                    index: index as u32,
                     min: sub(b.desc.position, half),
                     max: add(b.desc.position, half),
                 });
@@ -433,15 +461,6 @@ impl<const D: usize> PhysicsWorld<D> {
         }
         // Sweep along the axis with greatest center variance to avoid the common
         // degenerate case of a vertical stack whose every X interval overlaps.
-        let mut sum = [0.; D];
-        let mut squared = [0.; D];
-        for p in &self.proxies {
-            for axis in 0..D {
-                let c = (p.min[axis] + p.max[axis]) * 0.5;
-                sum[axis] += c;
-                squared[axis] += c * c;
-            }
-        }
         let count = self.len.max(1) as f32;
         let axis = (0..D)
             .max_by(|&a, &b| {
@@ -456,19 +475,22 @@ impl<const D: usize> PhysicsWorld<D> {
         });
         for i in 0..self.proxies.len() {
             let a = self.proxies[i];
+            let a_max = a.max[axis];
             for b in &self.proxies[i + 1..] {
-                if b.min[axis] > a.max[axis] {
+                if b.min[axis] > a_max {
                     break;
                 }
                 stats.broadphase_tests += 1;
                 if stats.broadphase_tests > self.config.max_pair_tests {
                     return Err(PhysicsError::PairCapacity);
                 }
-                if (0..D).any(|axis| a.min[axis] > b.max[axis] || b.min[axis] > a.max[axis]) {
+                if (0..D).any(|ax| a.min[ax] > b.max[ax] || b.min[ax] > a.max[ax]) {
                     continue;
                 }
-                let aa = self.slots[a.index].body.as_ref().unwrap();
-                let bb = self.slots[b.index].body.as_ref().unwrap();
+                let ai = a.index as usize;
+                let bi = b.index as usize;
+                let aa = self.slots[ai].body.as_ref().unwrap();
+                let bb = self.slots[bi].body.as_ref().unwrap();
                 if !aa.desc.layers.allows(bb.desc.layers) {
                     continue;
                 }
@@ -482,8 +504,9 @@ impl<const D: usize> PhysicsWorld<D> {
                 if self.pairs.len() == self.config.max_pairs {
                     return Err(PhysicsError::PairCapacity);
                 }
-                self.pairs
-                    .push((a.index.min(b.index), a.index.max(b.index)));
+                let lo = a.index.min(b.index);
+                let hi = a.index.max(b.index);
+                self.pairs.push((u64::from(lo) << 32) | u64::from(hi));
             }
         }
         // Stable handle order makes solver order independent of the sweep axis.
@@ -613,17 +636,19 @@ impl<const D: usize> PhysicsWorld<D> {
     }
 }
 
-fn solve<const D: usize>(a: &mut Body<D>, b: &mut Body<D>, m: Manifold<D>, slop: f32) {
+#[inline]
+fn solve<const D: usize>(a: &mut Body<D>, b: &mut Body<D>, m: Manifold<D>, slop: f32) -> bool {
     let ma = a.inv_mass();
     let mb = b.inv_mass();
     let inverse_mass = ma + mb;
     if inverse_mass == 0. {
-        return;
+        return false;
     }
+    let mut changed = false;
     let relative = sub(b.desc.velocity, a.desc.velocity);
     let speed = dot(relative, m.normal);
     if speed < 0. {
-        // Low-speed contacts must not bounce forever under gravity.
+        changed = true;
         let restitution = if speed < -1. {
             a.desc.restitution.max(b.desc.restitution)
         } else {
@@ -633,8 +658,9 @@ fn solve<const D: usize>(a: &mut Body<D>, b: &mut Body<D>, m: Manifold<D>, slop:
         a.desc.velocity = sub(a.desc.velocity, mul(m.normal, impulse * ma));
         b.desc.velocity = add(b.desc.velocity, mul(m.normal, impulse * mb));
         let tangent = sub(relative, mul(m.normal, speed));
-        let tangent_speed = length(tangent);
-        if tangent_speed > 1e-8 {
+        let t_sq = dot(tangent, tangent);
+        if t_sq > 1e-16 {
+            let tangent_speed = t_sq.sqrt();
             let friction = (a.desc.friction * b.desc.friction).sqrt();
             let friction_impulse = (tangent_speed / inverse_mass).min(friction * impulse);
             let friction_vector = mul(tangent, friction_impulse / tangent_speed);
@@ -642,7 +668,11 @@ fn solve<const D: usize>(a: &mut Body<D>, b: &mut Body<D>, m: Manifold<D>, slop:
             b.desc.velocity = sub(b.desc.velocity, mul(friction_vector, mb));
         }
     }
-    let correction = (m.penetration - slop).max(0.) * 0.75 / inverse_mass;
-    a.desc.position = sub(a.desc.position, mul(m.normal, correction * ma));
-    b.desc.position = add(b.desc.position, mul(m.normal, correction * mb));
+    if m.penetration > slop {
+        changed = true;
+        let correction = (m.penetration - slop) * 0.75 / inverse_mass;
+        a.desc.position = sub(a.desc.position, mul(m.normal, correction * ma));
+        b.desc.position = add(b.desc.position, mul(m.normal, correction * mb));
+    }
+    changed
 }

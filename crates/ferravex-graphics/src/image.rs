@@ -194,30 +194,61 @@ impl Framebuffer {
     /// RGBA PNG with original CRC/Adler and uncompressed DEFLATE blocks.
     /// This trades file size for a small dependency-free, browser-viewable export.
     pub fn to_png(&self) -> Vec<u8> {
-        let mut filtered = Vec::with_capacity(self.pixels().len() * 4 + self.height as usize);
-        for row in self.pixels().chunks_exact(self.width as usize) {
-            filtered.push(0);
-            for pixel in row {
-                filtered.extend_from_slice(pixel);
-            }
-        }
-        let mut zlib = vec![0x78, 0x01];
-        let block_count = filtered.len().div_ceil(65535);
-        for (index, block) in filtered.chunks(65535).enumerate() {
-            zlib.push(u8::from(index + 1 == block_count));
-            let length = block.len() as u16;
-            zlib.extend_from_slice(&length.to_le_bytes());
-            zlib.extend_from_slice(&(!length).to_le_bytes());
-            zlib.extend_from_slice(block);
-        }
-        zlib.extend_from_slice(&adler32(&filtered).to_be_bytes());
-        let mut output = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut header = Vec::with_capacity(13);
-        header.extend_from_slice(&self.width.to_be_bytes());
-        header.extend_from_slice(&self.height.to_be_bytes());
-        header.extend([8, 6, 0, 0, 0]);
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let row_bytes = width * 4;
+        let filtered_len = row_bytes * height + height;
+        let block_count = filtered_len.div_ceil(65535);
+        let zlib_len = 2 + filtered_len + block_count * 5 + 4;
+        // 8 sig + 25 IHDR + (12 + zlib_len) IDAT + 12 IEND
+        let mut output = Vec::with_capacity(8 + 25 + 12 + zlib_len + 12);
+        output.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut header = [0_u8; 13];
+        header[0..4].copy_from_slice(&self.width.to_be_bytes());
+        header[4..8].copy_from_slice(&self.height.to_be_bytes());
+        header[8..13].copy_from_slice(&[8, 6, 0, 0, 0]);
         chunk(&mut output, b"IHDR", &header);
-        chunk(&mut output, b"IDAT", &zlib);
+
+        // Stream filtered scanlines directly into stored DEFLATE blocks inside IDAT,
+        // avoiding the separate 2x intermediate filtered + zlib buffers.
+        output.extend_from_slice(&(zlib_len as u32).to_be_bytes());
+        let idat_start = output.len();
+        output.extend_from_slice(b"IDAT");
+        output.extend_from_slice(&[0x78, 0x01]);
+
+        let mut adler_a = 1_u32;
+        let mut adler_b = 0_u32;
+        let mut remaining_total = filtered_len;
+        let mut block_rem = 0_usize;
+        let pixels = self.pixels();
+        for row in pixels.chunks_exact(width) {
+            let raw = row.as_flattened();
+            // Emit filter byte (0) followed by raw RGBA row bytes across 65535-byte stored blocks.
+            let mut emit = |mut slice: &[u8]| {
+                adler32_update(&mut adler_a, &mut adler_b, slice);
+                while !slice.is_empty() {
+                    if block_rem == 0 {
+                        let block_len = remaining_total.min(65535);
+                        remaining_total -= block_len;
+                        output.push(u8::from(remaining_total == 0));
+                        let len16 = block_len as u16;
+                        output.extend_from_slice(&len16.to_le_bytes());
+                        output.extend_from_slice(&(!len16).to_le_bytes());
+                        block_rem = block_len;
+                    }
+                    let take = slice.len().min(block_rem);
+                    output.extend_from_slice(&slice[..take]);
+                    slice = &slice[take..];
+                    block_rem -= take;
+                }
+            };
+            emit(&[0]);
+            emit(raw);
+        }
+        let adler = (adler_b << 16) | adler_a;
+        output.extend_from_slice(&adler.to_be_bytes());
+        let idat_crc = crc32_slice(&output[idat_start..]);
+        output.extend_from_slice(&idat_crc.to_be_bytes());
         chunk(&mut output, b"IEND", &[]);
         output
     }
@@ -230,30 +261,101 @@ impl Framebuffer {
         std::fs::write(path, self.to_ppm())
     }
 }
-fn adler32(bytes: &[u8]) -> u32 {
-    let mut a = 1_u32;
-    let mut b = 0_u32;
-    for byte in bytes {
-        a = (a + u32::from(*byte)) % 65521;
-        b = (b + a) % 65521;
+fn adler32_update(a: &mut u32, b: &mut u32, mut bytes: &[u8]) {
+    // 5552 is the largest chunk guaranteed not to overflow u32 before modulo 65521.
+    const NMAX: usize = 5552;
+    let mut s1 = *a;
+    let mut s2 = *b;
+    while !bytes.is_empty() {
+        let take = bytes.len().min(NMAX);
+        let (head, tail) = bytes.split_at(take);
+        let chunks = head.chunks_exact(16);
+        let rem = chunks.remainder();
+        for c in chunks {
+            for &byte in c {
+                s1 += u32::from(byte);
+                s2 += s1;
+            }
+        }
+        for &byte in rem {
+            s1 += u32::from(byte);
+            s2 += s1;
+        }
+        s1 %= 65521;
+        s2 %= 65521;
+        bytes = tail;
     }
+    *a = s1;
+    *b = s2;
+}
+#[cfg(test)]
+fn adler32(bytes: &[u8]) -> u32 {
+    let (mut a, mut b) = (1_u32, 0_u32);
+    adler32_update(&mut a, &mut b, bytes);
     (b << 16) | a
 }
+#[cfg(test)]
 fn crc32(bytes: impl Iterator<Item = u8>) -> u32 {
     let mut crc = !0_u32;
     for byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ if crc & 1 != 0 { 0xedb88320 } else { 0 };
-        }
+        crc = (crc >> 8) ^ CRC32_TABLES[0][((crc ^ u32::from(byte)) & 0xff) as usize];
     }
     !crc
+}
+const CRC32_TABLES: [[u32; 256]; 8] = {
+    let mut tables = [[0_u32; 256]; 8];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = (c >> 1) ^ if c & 1 != 0 { 0xedb8_8320 } else { 0 };
+            k += 1;
+        }
+        tables[0][i] = c;
+        i += 1;
+    }
+    let mut t = 1;
+    while t < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = tables[t - 1][i];
+            tables[t][i] = (prev >> 8) ^ tables[0][(prev & 0xff) as usize];
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
+};
+fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    let chunks = bytes.chunks_exact(8);
+    let rem = chunks.remainder();
+    for chunk in chunks {
+        let low = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let high = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        crc = CRC32_TABLES[7][(low & 0xff) as usize]
+            ^ CRC32_TABLES[6][((low >> 8) & 0xff) as usize]
+            ^ CRC32_TABLES[5][((low >> 16) & 0xff) as usize]
+            ^ CRC32_TABLES[4][(low >> 24) as usize]
+            ^ CRC32_TABLES[3][(high & 0xff) as usize]
+            ^ CRC32_TABLES[2][((high >> 8) & 0xff) as usize]
+            ^ CRC32_TABLES[1][((high >> 16) & 0xff) as usize]
+            ^ CRC32_TABLES[0][(high >> 24) as usize];
+    }
+    for &byte in rem {
+        crc = (crc >> 8) ^ CRC32_TABLES[0][((crc ^ u32::from(byte)) & 0xff) as usize];
+    }
+    crc
+}
+fn crc32_slice(bytes: &[u8]) -> u32 {
+    !crc32_update(!0_u32, bytes)
 }
 fn chunk(output: &mut Vec<u8>, kind: &[u8; 4], bytes: &[u8]) {
     output.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
     output.extend_from_slice(kind);
     output.extend_from_slice(bytes);
-    output.extend_from_slice(&crc32(kind.iter().chain(bytes).copied()).to_be_bytes());
+    let crc = !crc32_update(crc32_update(!0_u32, kind), bytes);
+    output.extend_from_slice(&crc.to_be_bytes());
 }
 #[cfg(test)]
 mod tests {

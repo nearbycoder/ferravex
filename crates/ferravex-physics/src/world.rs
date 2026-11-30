@@ -180,24 +180,45 @@ struct Constraint {
     cache: Option<(usize, usize)>,
 }
 /// One collider's current pose, bounds, substep start position and filter
-/// data, cached once per substep for the all-pairs continuous sweep.
+/// data, cached once per substep for the continuous sweep broadphase.
 #[derive(Clone, Copy)]
 struct CcdTarget {
+    body: RigidBodyHandle,
     pose: geometry::Pose,
     start: Vec3,
     bounds: Bounds,
+    /// Conservative swept AABB covering `bounds` plus negative displacement
+    /// `start - pose.position`, so `own_swept.intersects(swept_bounds)` is a
+    /// guaranteed superset of `swept_relative.intersects(bounds)`.
+    swept_bounds: Bounds,
     shape: Shape,
     sensor: bool,
     membership: u32,
     filter: u32,
 }
 impl CcdTarget {
-    fn new(collider: &Collider, body: &crate::body::Core, origin: Vec3, rotation: Quat) -> Self {
+    fn new(
+        body_handle: RigidBodyHandle,
+        collider: &Collider,
+        body: &crate::body::Core,
+        origin: Vec3,
+        rotation: Quat,
+    ) -> Self {
         let pose = collider.pose(body);
+        let start = origin + rotation * collider.local_translation;
+        let bounds = geometry::bounds(collider.shape, pose.position, pose.rotation);
+        let neg_disp = start - pose.position;
+        let pad = Vec3::splat(1.0e-4);
+        let swept_bounds = Bounds {
+            min: bounds.min + neg_disp.min(Vec3::ZERO) - pad,
+            max: bounds.max + neg_disp.max(Vec3::ZERO) + pad,
+        };
         Self {
+            body: body_handle,
             pose,
-            start: origin + rotation * collider.local_translation,
-            bounds: geometry::bounds(collider.shape, pose.position, pose.rotation),
+            start,
+            bounds,
+            swept_bounds,
             shape: collider.shape,
             sensor: collider.sensor,
             membership: collider.membership,
@@ -210,6 +231,20 @@ struct Proxy {
     body: RigidBodyHandle,
     collider: ColliderHandle,
     bounds: Bounds,
+    membership: u32,
+    filter: u32,
+    kind: Kind,
+    sensor: bool,
+}
+#[derive(Clone, Copy)]
+struct SleepWorldCache {
+    dt: f32,
+    gravity: Vec3,
+    settings: SolverSettings,
+    fingerprint: u64,
+    body_count: usize,
+    collider_count: usize,
+    stats: StepStats,
 }
 /// Bodies and child collider handles use generation counters;
 /// capacity is deliberately limited to 4096 bodies for predictable memory use.
@@ -236,10 +271,14 @@ pub struct World<B> {
     islands: Islands,
     last_gravity: Vec3,
     old_positions: Vec<(RigidBodyHandle, Vec3, Quat)>,
-    /// Reused sweep scratch: per-collider targets and each `old_positions`
-    /// entry's first target index, followed by the total count.
+    /// Reused sweep scratch: per-collider targets, body spans, and X-sorted broadphase.
     ccd_targets: Vec<CcdTarget>,
     ccd_first: Vec<usize>,
+    ccd_order: Vec<usize>,
+    ccd_wide: Vec<usize>,
+    ccd_prefix_max_x: Vec<f32>,
+    active_constraints: Vec<usize>,
+    sleep_cache: Option<SleepWorldCache>,
     mass_updates: Vec<(RigidBodyHandle, Option<crate::mass::Mass>)>,
     events: Vec<ContactEvent>,
     constraints: Vec<Constraint>,
@@ -275,6 +314,11 @@ impl<B: Access> World<B> {
             old_positions: Vec::new(),
             ccd_targets: Vec::new(),
             ccd_first: Vec::new(),
+            ccd_order: Vec::new(),
+            ccd_wide: Vec::new(),
+            ccd_prefix_max_x: Vec::new(),
+            active_constraints: Vec::new(),
+            sleep_cache: None,
             mass_updates: Vec::new(),
             events: Vec::new(),
             constraints: Vec::new(),
@@ -495,12 +539,92 @@ impl<B: Access> World<B> {
     /// # Panics
     /// Invalid timesteps or non-finite gravity panic before replacing contact
     /// events or advancing bodies. Invalid compound mass properties also panic.
+    fn compute_sleeping_fingerprint(&self) -> Option<u64> {
+        if !self.settings.allow_sleep || self.impact_settings.is_some() || !self.joints.is_empty() {
+            return None;
+        }
+        let mut h = 0xcbf29ce484222325_u64;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x100000001b3);
+        };
+        for (id, body) in self.bodies.iter() {
+            let b = body.core();
+            if b.solver_dirty || b.wake_requested || b.force != Vec3::ZERO || b.torque != Vec3::ZERO
+            {
+                return None;
+            }
+            match b.kind {
+                Kind::Dynamic => {
+                    if !b.sleeping || b.quiet < self.settings.sleep_delay {
+                        return None;
+                    }
+                }
+                Kind::Kinematic => {
+                    if b.next_position.is_some()
+                        || b.next_rotation.is_some()
+                        || b.velocity.length_squared() + b.angular_velocity.length_squared() > 1e-12
+                    {
+                        return None;
+                    }
+                }
+                Kind::Fixed => {}
+            }
+            mix(id.index as u64);
+            mix(u64::from(id.generation));
+            mix(b.revision);
+            mix(b.kind as u64);
+            mix(u64::from(b.position.x.to_bits()) | (u64::from(b.position.y.to_bits()) << 32));
+            mix(u64::from(b.position.z.to_bits()) | (u64::from(b.gravity_scale.to_bits()) << 32));
+            mix(u64::from(b.rotation.x.to_bits()) | (u64::from(b.rotation.y.to_bits()) << 32));
+            mix(u64::from(b.rotation.z.to_bits()) | (u64::from(b.rotation.w.to_bits()) << 32));
+            mix(u64::from(b.velocity.x.to_bits()) | (u64::from(b.velocity.y.to_bits()) << 32));
+            mix(u64::from(b.velocity.z.to_bits())
+                | (u64::from(b.angular_velocity.x.to_bits()) << 32));
+            mix(u64::from(b.angular_velocity.y.to_bits())
+                | (u64::from(b.angular_velocity.z.to_bits()) << 32));
+        }
+        for (cid, c) in self.colliders.iter() {
+            if c.dirty || c.mass_dirty {
+                return None;
+            }
+            mix(cid.index as u64);
+            mix(u64::from(cid.generation));
+            mix(c.revision);
+            mix(u64::from(c.membership) | (u64::from(c.filter) << 32));
+            mix(u64::from(c.sensor));
+        }
+        Some(h)
+    }
+
     pub fn step(&mut self, dt: f32) -> StepStats {
         assert!(
             dt.is_finite() && dt > 0. && dt <= 0.1,
             "use a fixed timestep in (0, 0.1]"
         );
         assert!(self.gravity.is_finite());
+        if let Some(cache) = self.sleep_cache {
+            if dt == cache.dt
+                && self.gravity == cache.gravity
+                && self.settings == cache.settings
+                && self.bodies.len() == cache.body_count
+                && self.colliders.len() == cache.collider_count
+                && self.compute_sleeping_fingerprint() == Some(cache.fingerprint)
+            {
+                self.events.clear();
+                self.clear_impacts();
+                self.broken_joints.clear();
+                self.last_step = cache.stats;
+                ferravex_core::telemetry::record_physics(
+                    cache.stats.broadphase_pairs,
+                    cache.stats.contact_points,
+                    cache.stats.ccd_impacts,
+                );
+                return cache.stats;
+            }
+            self.sleep_cache = None;
+        }
+        let asleep_before_step = self.compute_sleeping_fingerprint().is_some();
         self.refresh_mass_properties()
             .expect("valid compound mass properties");
         self.run_joints(JointPhase::Refresh, dt, &mut StepStats::default());
@@ -617,25 +741,45 @@ impl<B: Access> World<B> {
             .sort_unstable_by_key(|c| pair_key(c.collider1, c.collider2));
         self.next_contacts
             .dedup_by_key(|c| pair_key(c.collider1, c.collider2));
+        // Both `next_contacts` and `contacts` are sorted and deduplicated by `pair_key`.
+        // Emit all `Started` events first, then all `Stopped` events in O(M) linear scans.
+        let mut old_i = 0_usize;
         for c in &self.next_contacts {
-            if self
-                .contacts
-                .binary_search_by_key(&pair_key(c.collider1, c.collider2), |c| {
-                    pair_key(c.collider1, c.collider2)
-                })
-                .is_err()
+            let k = pair_key(c.collider1, c.collider2);
+            while old_i < self.contacts.len()
+                && pair_key(
+                    self.contacts[old_i].collider1,
+                    self.contacts[old_i].collider2,
+                ) < k
+            {
+                old_i += 1;
+            }
+            if old_i >= self.contacts.len()
+                || pair_key(
+                    self.contacts[old_i].collider1,
+                    self.contacts[old_i].collider2,
+                ) != k
             {
                 self.events
                     .push(ContactEvent::Started(c.collider1, c.collider2));
             }
         }
+        let mut new_i = 0_usize;
         for c in &self.contacts {
-            if self
-                .next_contacts
-                .binary_search_by_key(&pair_key(c.collider1, c.collider2), |c| {
-                    pair_key(c.collider1, c.collider2)
-                })
-                .is_err()
+            let k = pair_key(c.collider1, c.collider2);
+            while new_i < self.next_contacts.len()
+                && pair_key(
+                    self.next_contacts[new_i].collider1,
+                    self.next_contacts[new_i].collider2,
+                ) < k
+            {
+                new_i += 1;
+            }
+            if new_i >= self.next_contacts.len()
+                || pair_key(
+                    self.next_contacts[new_i].collider1,
+                    self.next_contacts[new_i].collider2,
+                ) != k
             {
                 self.events
                     .push(ContactEvent::Stopped(c.collider1, c.collider2));
@@ -649,6 +793,28 @@ impl<B: Access> World<B> {
         self.last_gravity = self.gravity;
         stats.cached_manifolds = self.manifolds.len();
         self.last_step = stats;
+        if asleep_before_step
+            && !gravity_changed
+            && stats.substeps == 1
+            && stats.cache_dropped == 0
+            && stats.warm_started_points == 0
+            && stats.velocity_constraints == 0
+            && stats.active_islands == 0
+            && stats.ccd_impacts == 0
+            && self.events.is_empty()
+            && self.joints.is_empty()
+            && let Some(fingerprint) = self.compute_sleeping_fingerprint()
+        {
+            self.sleep_cache = Some(SleepWorldCache {
+                dt,
+                gravity: self.gravity,
+                settings: self.settings,
+                fingerprint,
+                body_count: self.bodies.len(),
+                collider_count: self.colliders.len(),
+                stats,
+            });
+        }
         ferravex_core::telemetry::record_physics(
             stats.broadphase_pairs,
             stats.contact_points,
@@ -688,31 +854,63 @@ impl<B: Access> World<B> {
         {
             return 0;
         }
-        // Each target collider's pose, start, bounds and filter data are
-        // pair-independent: gather them once per substep instead of once per
-        // swept collider. `ccd_first[i]..ccd_first[i + 1]` are body i's colliders.
         let mut targets = std::mem::take(&mut self.ccd_targets);
         let mut first = std::mem::take(&mut self.ccd_first);
+        let mut order = std::mem::take(&mut self.ccd_order);
+        let mut wide = std::mem::take(&mut self.ccd_wide);
+        let mut prefix_max_x = std::mem::take(&mut self.ccd_prefix_max_x);
         targets.clear();
         first.clear();
+        order.clear();
+        wide.clear();
+        // Fixed bodies (floors/walls) often span the whole arena in X; separating
+        // them keeps `prefix_max_x` tight for dynamic targets so sweep queries
+        // terminate after a few local neighbors instead of scanning the full list.
         for &(id, origin, rotation) in &self.old_positions {
             let body = self.bodies[id].core();
+            let is_fixed = body.kind == Kind::Fixed;
             first.push(targets.len());
-            targets.extend(
-                body.colliders
-                    .iter()
-                    .map(|&child| CcdTarget::new(&self.colliders[child], body, origin, rotation)),
-            );
+            for &child in &body.colliders {
+                let ti = targets.len();
+                let target = CcdTarget::new(id, &self.colliders[child], body, origin, rotation);
+                if !target.sensor {
+                    if is_fixed || (target.swept_bounds.max.x - target.swept_bounds.min.x) > 8.0 {
+                        wide.push(ti);
+                    } else {
+                        order.push(ti);
+                    }
+                }
+                targets.push(target);
+            }
         }
         first.push(targets.len());
+        order.sort_unstable_by(|&a, &b| {
+            targets[a]
+                .swept_bounds
+                .min
+                .x
+                .total_cmp(&targets[b].swept_bounds.min.x)
+                .then(a.cmp(&b))
+        });
+        prefix_max_x.clear();
+        let mut running_max = f32::NEG_INFINITY;
+        for &ti in &order {
+            running_max = running_max.max(targets[ti].swept_bounds.max.x);
+            prefix_max_x.push(running_max);
+        }
+
+        let has_disabled = !self.disabled_joint_pairs.is_empty();
+        let planar = self.planar;
         let mut hits = 0;
         for (index, &(id, start_origin, start_rotation)) in self.old_positions.iter().enumerate() {
             if !swept_body(self.bodies[id].core()) {
                 continue;
             }
             let mut closest = 1.;
+            let mut best_ti = usize::MAX;
             let mut correction = None;
-            for own in &targets[first[index]..first[index + 1]] {
+            for own_ti in first[index]..first[index + 1] {
+                let own = targets[own_ti];
                 if own.sensor {
                     continue;
                 }
@@ -728,86 +926,160 @@ impl<B: Access> World<B> {
                 } else {
                     1e-12
                 };
-                for (other_index, &(other, _, _)) in self.old_positions.iter().enumerate() {
-                    if other == id || self.joint_contacts_disabled(id, other) {
-                        continue;
+                let own_swept = Bounds {
+                    min: start.min(end) - Vec3::splat(radius),
+                    max: start.max(end) + Vec3::splat(radius),
+                };
+                let mut test_target = |ti: usize| {
+                    let target = targets[ti];
+                    if target.swept_bounds.max.x < own_swept.min.x
+                        || target.swept_bounds.min.x > own_swept.max.x
+                        || target.swept_bounds.min.y > own_swept.max.y
+                        || target.swept_bounds.max.y < own_swept.min.y
+                        || target.swept_bounds.min.z > own_swept.max.z
+                        || target.swept_bounds.max.z < own_swept.min.z
+                    {
+                        return;
                     }
-                    for target in &targets[first[other_index]..first[other_index + 1]] {
-                        if target.sensor
-                            || own.membership & target.filter == 0
-                            || target.membership & own.filter == 0
-                        {
-                            continue;
-                        }
-                        let target_pose = target.pose;
-                        let relative_start = start - target.start + target_pose.position;
-                        if relative_start.distance_squared(end) < minimum_motion {
-                            continue;
-                        }
-                        let swept = Bounds {
-                            min: relative_start.min(end) - Vec3::splat(radius),
-                            max: relative_start.max(end) + Vec3::splat(radius),
-                        };
-                        if !swept.intersects(target.bounds) {
-                            continue;
-                        }
-                        let impact = match (own.shape, target.shape) {
-                            (Shape::Ball(r), shape) => geometry::sweep_ball(
-                                relative_start,
-                                end,
-                                r,
-                                shape,
-                                target_pose.position,
-                                target_pose.rotation,
-                                self.planar,
-                            ),
-                            (Shape::Box(h), Shape::Box(target_half)) => geometry::sweep_box(
-                                relative_start,
-                                end,
-                                h,
-                                own.pose.rotation,
-                                target_half,
-                                &target_pose,
-                            ),
-                            _ => None,
-                        };
-                        if let Some((t, n)) = impact
-                            && t < closest
-                            && (end - relative_start).dot(n) < -1e-7
-                        {
-                            closest = t;
-                            correction = Some(
-                                relative_start + (end - relative_start) * t + n * 0.00002 - end,
-                            );
-                        }
+                    if target.body == id
+                        || own.membership & target.filter == 0
+                        || target.membership & own.filter == 0
+                    {
+                        return;
                     }
+                    if has_disabled && self.joint_contacts_disabled(id, target.body) {
+                        return;
+                    }
+                    let target_pose = target.pose;
+                    let relative_start = start - target.start + target_pose.position;
+                    if relative_start.distance_squared(end) < minimum_motion {
+                        return;
+                    }
+                    let swept = Bounds {
+                        min: relative_start.min(end) - Vec3::splat(radius),
+                        max: relative_start.max(end) + Vec3::splat(radius),
+                    };
+                    if !swept.intersects(target.bounds) {
+                        return;
+                    }
+                    let impact = match (own.shape, target.shape) {
+                        (Shape::Ball(r), shape) => geometry::sweep_ball(
+                            relative_start,
+                            end,
+                            r,
+                            shape,
+                            target_pose.position,
+                            target_pose.rotation,
+                            planar,
+                        ),
+                        (Shape::Box(h), Shape::Box(target_half)) => geometry::sweep_box(
+                            relative_start,
+                            end,
+                            h,
+                            own.pose.rotation,
+                            target_half,
+                            &target_pose,
+                        ),
+                        _ => None,
+                    };
+                    if let Some((t, n)) = impact
+                        && (t < closest || (t == closest && ti < best_ti))
+                        && (end - relative_start).dot(n) < -1e-7
+                    {
+                        closest = t;
+                        best_ti = ti;
+                        correction =
+                            Some(relative_start + (end - relative_start) * t + n * 0.00002 - end);
+                    }
+                };
+                for &ti in &wide {
+                    test_target(ti);
+                }
+                let end_k =
+                    order.partition_point(|&ti| targets[ti].swept_bounds.min.x <= own_swept.max.x);
+                for k in (0..end_k).rev() {
+                    if prefix_max_x[k] < own_swept.min.x {
+                        break;
+                    }
+                    test_target(order[k]);
                 }
             }
             if let Some(delta) = correction {
                 self.bodies[id].core_mut().position += delta;
                 // Later swept bodies observe this corrected pose as their target.
                 let body = self.bodies[id].core();
-                for (cached, &child) in targets[first[index]..first[index + 1]]
-                    .iter_mut()
-                    .zip(&body.colliders)
-                {
-                    *cached =
-                        CcdTarget::new(&self.colliders[child], body, start_origin, start_rotation);
+                let mut need_resort = false;
+                for (offset, &child) in body.colliders.iter().enumerate() {
+                    let ti = first[index] + offset;
+                    let prev = targets[ti];
+                    let was_wide =
+                        prev.sensor || (prev.swept_bounds.max.x - prev.swept_bounds.min.x) > 8.0;
+                    let mut updated = CcdTarget::new(
+                        id,
+                        &self.colliders[child],
+                        body,
+                        start_origin,
+                        start_rotation,
+                    );
+                    if !was_wide
+                        && updated.swept_bounds.min.x >= prev.swept_bounds.min.x
+                        && updated.swept_bounds.max.x <= prev.swept_bounds.max.x
+                    {
+                        // Keep the conservative X envelope so `order` and `prefix_max_x`
+                        // remain valid without O(N) resorting on every hit.
+                        updated.swept_bounds.min.x = prev.swept_bounds.min.x;
+                        updated.swept_bounds.max.x = prev.swept_bounds.max.x;
+                    } else if !was_wide {
+                        need_resort = true;
+                    }
+                    targets[ti] = updated;
+                }
+                if need_resort {
+                    for i in 1..order.len() {
+                        let key = order[i];
+                        let key_x = targets[key].swept_bounds.min.x;
+                        let mut j = i;
+                        while j > 0 {
+                            let prev = order[j - 1];
+                            let prev_x = targets[prev].swept_bounds.min.x;
+                            if prev_x > key_x || (prev_x == key_x && prev > key) {
+                                order[j] = prev;
+                                j -= 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        order[j] = key;
+                    }
+                    let mut running = f32::NEG_INFINITY;
+                    for (slot, &ti) in prefix_max_x.iter_mut().zip(&order) {
+                        running = running.max(targets[ti].swept_bounds.max.x);
+                        *slot = running;
+                    }
                 }
                 hits += 1;
             }
         }
         self.ccd_targets = targets;
         self.ccd_first = first;
+        self.ccd_order = order;
+        self.ccd_wide = wide;
+        self.ccd_prefix_max_x = prefix_max_x;
         hits
     }
     fn solve_velocities(&mut self, stats: &mut StepStats) {
         // Waking is complete and velocity iterations do not change body poses,
-        // masses or contact normals. Reuse the normal denominator for all
-        // iterations; tangent directions still follow the current slip velocity.
-        for c in &mut self.constraints {
+        // masses or contact normals. Filter sleeping constraints once and reuse
+        // the normal denominator across all velocity iterations.
+        self.active_constraints.clear();
+        for (i, c) in self.constraints.iter_mut().enumerate() {
             let a = self.bodies[c.a].core();
             let b = self.bodies[c.b].core();
+            if a.sleeping && (b.sleeping || b.kind != Kind::Dynamic)
+                || b.sleeping && a.kind != Kind::Dynamic
+            {
+                continue;
+            }
             c.ra = c.point - a.world_com();
             c.rb = c.point - b.world_com();
             c.normal_denominator = if a.contact_inv_mass() + b.contact_inv_mass() == 0. {
@@ -815,17 +1087,18 @@ impl<B: Access> World<B> {
             } else {
                 effective_mass(a, b, c.ra, c.rb, c.normal)
             };
+            self.active_constraints.push(i);
+        }
+        let has_joints = !self.joints.is_empty();
+        if self.active_constraints.is_empty() && !has_joints {
+            return;
         }
         for _ in 0..self.settings.velocity_iterations {
-            for c in &mut self.constraints {
+            for &ci in &self.active_constraints {
+                let c = &mut self.constraints[ci];
                 let (a, b) = self.bodies.two_mut(c.a, c.b);
                 let a = a.core_mut();
                 let b = b.core_mut();
-                if a.sleeping && (b.sleeping || b.kind != Kind::Dynamic)
-                    || b.sleeping && a.kind != Kind::Dynamic
-                {
-                    continue;
-                }
                 stats.velocity_constraints += 1;
                 let (ra, rb) = (c.ra, c.rb);
                 let denom = c.normal_denominator;
@@ -835,17 +1108,22 @@ impl<B: Access> World<B> {
                 let relative = b.offset_velocity(rb) - a.offset_velocity(ra);
                 let change = (c.bounce - relative.dot(c.normal)) / denom;
                 let accumulated = (c.normal_impulse + change).max(0.);
-                let j = c.normal * (accumulated - c.normal_impulse);
+                let dj = accumulated - c.normal_impulse;
                 c.normal_impulse = accumulated;
                 if c.impact_approach > 0. {
                     c.impact_peak = c.impact_peak.max((accumulated - c.impact_baseline).max(0.));
                 }
-                a.offset_impulse(-j, ra);
-                b.offset_impulse(j, rb);
+                if dj != 0. {
+                    let j = c.normal * dj;
+                    a.offset_impulse(-j, ra);
+                    b.offset_impulse(j, rb);
+                }
                 let relative = b.offset_velocity(rb) - a.offset_velocity(ra);
                 let tangent = relative - c.normal * relative.dot(c.normal);
                 let mut candidate = c.tangent_impulse;
-                if let Some(t) = tangent.try_normalize() {
+                if tangent != Vec3::ZERO
+                    && let Some(t) = tangent.try_normalize()
+                {
                     let denominator = effective_mass(a, b, ra, rb, t);
                     if denominator > 1e-10 {
                         candidate -= t * (relative.dot(t) / denominator);
@@ -853,15 +1131,19 @@ impl<B: Access> World<B> {
                 }
                 // Re-clamp even at zero slip: a reduced normal load also reduces
                 // the friction cone of an already accumulated tangent impulse.
-                let new = if candidate.length() <= c.static_friction * c.normal_impulse {
+                let new = if candidate == Vec3::ZERO
+                    || candidate.length() <= c.static_friction * c.normal_impulse
+                {
                     candidate
                 } else {
                     candidate.clamp_length_max(c.friction * c.normal_impulse)
                 };
                 let j = new - c.tangent_impulse;
                 c.tangent_impulse = new;
-                a.offset_impulse(-j, ra);
-                b.offset_impulse(j, rb);
+                if j != Vec3::ZERO {
+                    a.offset_impulse(-j, ra);
+                    b.offset_impulse(j, rb);
+                }
                 if c.rolling_resistance > 0. {
                     let relative = b.angular_velocity - a.angular_velocity;
                     if let Some(axis) = relative.try_normalize() {
@@ -879,26 +1161,43 @@ impl<B: Access> World<B> {
                     }
                 }
             }
-            self.run_joints(JointPhase::Velocity, 0., stats);
+            if has_joints {
+                self.run_joints(JointPhase::Velocity, 0., stats);
+            }
         }
     }
     fn solve_positions(&mut self) {
+        let has_joints = !self.joints.is_empty();
+        if self.active_constraints.is_empty() && !has_joints {
+            return;
+        }
         for _ in 0..self.settings.position_iterations {
-            for c in &self.constraints {
+            for &ci in &self.active_constraints {
+                let c = &self.constraints[ci];
                 let (a, b) = self.bodies.two_mut(c.a, c.b);
                 let a = a.core_mut();
                 let b = b.core_mut();
                 if a.contact_inv_mass() + b.contact_inv_mass() == 0. {
                     continue;
                 }
-                let pa = a.position + a.rotation * c.local_a;
-                let pb = b.position + b.rotation * c.local_b;
-                let ra = a.rotation * (c.local_a - a.local_com);
-                let rb = b.rotation * (c.local_b - b.local_com);
+                let ra_off = a.rotation * c.local_a;
+                let rb_off = b.rotation * c.local_b;
+                let pa = a.position + ra_off;
+                let pb = b.position + rb_off;
                 let depth = -(pb - pa).dot(c.normal);
                 if depth <= 0.0005 {
                     continue;
                 }
+                let ra = if a.local_com == Vec3::ZERO {
+                    ra_off
+                } else {
+                    a.rotation * (c.local_a - a.local_com)
+                };
+                let rb = if b.local_com == Vec3::ZERO {
+                    rb_off
+                } else {
+                    b.rotation * (c.local_b - b.local_com)
+                };
                 let denom = effective_mass(a, b, ra, rb, c.normal);
                 if denom <= 1e-10 {
                     continue;
@@ -907,7 +1206,9 @@ impl<B: Access> World<B> {
                 a.position_impulse(-j, ra.cross(-j));
                 b.position_impulse(j, rb.cross(j));
             }
-            self.run_joints(JointPhase::Position, 0., &mut StepStats::default());
+            if has_joints {
+                self.run_joints(JointPhase::Position, 0., &mut StepStats::default());
+            }
         }
     }
     pub(crate) fn cast_ray(

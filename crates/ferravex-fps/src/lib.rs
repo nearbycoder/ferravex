@@ -384,6 +384,25 @@ impl Match {
         } = output;
         let mut shots = [None; MAX_PLAYERS];
         let mut shot_count = 0;
+        // Pre-index first input / shot time per player ID in O(P) instead of O(P^2).
+        let mut input_map: [Option<InputFrame>; MAX_PLAYERS] = [None; MAX_PLAYERS];
+        for &(id, frame) in inputs {
+            if let Some(slot) = input_map.get_mut(id as usize)
+                && slot.is_none()
+            {
+                *slot = Some(frame);
+            }
+        }
+        let mut shot_time_map: [Option<u32>; MAX_PLAYERS] = [None; MAX_PLAYERS];
+        if !shot_times.is_empty() {
+            for time in shot_times.iter().take(MAX_PLAYERS) {
+                if let Some(slot) = shot_time_map.get_mut(time.player as usize)
+                    && slot.is_none()
+                {
+                    *slot = Some(time.tick);
+                }
+            }
+        }
         let mut order: [usize; MAX_PLAYERS] = std::array::from_fn(|i| i);
         if spawn.is_some() {
             order[..self.players.len()].sort_unstable_by_key(|i| self.players[*i].id);
@@ -394,15 +413,25 @@ impl Match {
         let indices = (0..self.players.len()).map(|i| if policy_order { order[i] } else { i });
         for index in indices {
             let player = &mut self.players[index];
-            let mut input = inputs
-                .iter()
-                .find(|(id, _)| *id == player.id)
-                .map(|(_, i)| *i)
-                .unwrap_or(InputFrame {
-                    yaw: player.yaw,
-                    pitch: player.pitch,
-                    ..Default::default()
+            let found_input = input_map
+                .get(player.id as usize)
+                .copied()
+                .flatten()
+                .or_else(|| {
+                    if (player.id as usize) >= MAX_PLAYERS {
+                        inputs
+                            .iter()
+                            .find(|(id, _)| *id == player.id)
+                            .map(|(_, i)| *i)
+                    } else {
+                        None
+                    }
                 });
+            let mut input = found_input.unwrap_or(InputFrame {
+                yaw: player.yaw,
+                pitch: player.pitch,
+                ..Default::default()
+            });
             input = rules.input(player, input).sanitized();
             if rules.frozen(player.id) {
                 player.velocity = Vec3::ZERO;
@@ -414,11 +443,17 @@ impl Match {
                 player.velocity = Vec3::ZERO;
                 continue;
             }
-            let shot_tick = shot_times
-                .iter()
-                .take(MAX_PLAYERS)
-                .find(|time| time.player == player.id)
-                .map(|time| time.tick);
+            let shot_tick = if shot_times.is_empty() {
+                None
+            } else if let Some(slot) = shot_time_map.get(player.id as usize) {
+                *slot
+            } else {
+                shot_times
+                    .iter()
+                    .take(MAX_PLAYERS)
+                    .find(|time| time.player == player.id)
+                    .map(|time| time.tick)
+            };
             if input.buttons & BUTTON_FIRE != 0
                 && let Some(tick) = shot_tick
                 && let Err(error) = self.rewind.validate(self.tick, tick)
@@ -692,10 +727,23 @@ impl Arena {
 impl Terrain for Arena {
     fn visit(&self, bounds: QueryBounds, visitor: &mut dyn FnMut(CharacterObstacle)) {
         visitor(self.character_obstacle(0).unwrap());
-        for i in 0..self.solids.len() {
-            let o = self.character_obstacle(i as u64 + 1).unwrap();
-            if !o.valid() || bounds.intersects(o.bounds()) {
-                visitor(o);
+        for (i, solid) in self.solids.iter().enumerate() {
+            let c = solid.center;
+            let h = solid.half_extents;
+            let valid_fast = c.is_finite()
+                && c.abs().max_element() <= 1e6
+                && h.is_finite()
+                && h.min_element() > 0.
+                && h.max_element() <= 10000.;
+            if !valid_fast
+                || (c.x - h.x <= bounds.max.x
+                    && c.x + h.x >= bounds.min.x
+                    && c.y - h.y <= bounds.max.y
+                    && c.y + h.y >= bounds.min.y
+                    && c.z - h.z <= bounds.max.z
+                    && c.z + h.z >= bounds.min.z)
+            {
+                visitor(CharacterObstacle::cuboid(i as u64 + 1, c, h));
             }
         }
     }

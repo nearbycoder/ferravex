@@ -196,6 +196,7 @@ impl<B: Access> World<B> {
                 && b.force.length_squared() + b.torque.length_squared() < 1e-12;
             f.gravity |= (self.gravity * b.gravity_scale).length_squared() > 1e-12;
         }
+        let neg_gravity_dir = (-self.gravity).normalize_or_zero();
         for c in &self.constraints {
             for (id, other, normal) in [(c.a, c.b, -c.normal), (c.b, c.a, c.normal)] {
                 let b = self.bodies[id].core();
@@ -208,10 +209,17 @@ impl<B: Access> World<B> {
                 if moving(other) {
                     f.quiet = false;
                 }
-                if other.kind != Kind::Dynamic
-                    && normal.dot(-(self.gravity * b.gravity_scale).normalize_or_zero()) > 0.2
-                {
-                    f.anchored = true;
+                if other.kind != Kind::Dynamic {
+                    let g_dir = if b.gravity_scale > 0. {
+                        neg_gravity_dir
+                    } else if b.gravity_scale < 0. {
+                        -neg_gravity_dir
+                    } else {
+                        Vec3::ZERO
+                    };
+                    if normal.dot(g_dir) > 0.2 {
+                        f.anchored = true;
+                    }
                 }
             }
         }

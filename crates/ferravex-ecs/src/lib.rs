@@ -268,10 +268,12 @@ trait ErasedStorage {
     fn as_any_mut(&mut self) -> &mut dyn StdAny;
     fn erase(&mut self, index: usize);
     fn prepared_capacity(&self) -> usize;
+    fn presence(&self) -> &[u64];
 }
 
 struct Storage<T> {
     slots: Vec<Option<RefCell<T>>>,
+    present: Vec<u64>,
     prepared: usize,
 }
 
@@ -279,6 +281,7 @@ impl<T> Default for Storage<T> {
     fn default() -> Self {
         Self {
             slots: Vec::new(),
+            present: Vec::new(),
             prepared: 0,
         }
     }
@@ -295,9 +298,15 @@ impl<T: 'static> ErasedStorage for Storage<T> {
         if let Some(slot) = self.slots.get_mut(index) {
             *slot = None;
         }
+        if let Some(word) = self.present.get_mut(index >> 6) {
+            *word &= !(1_u64 << (index & 63));
+        }
     }
     fn prepared_capacity(&self) -> usize {
         self.prepared
+    }
+    fn presence(&self) -> &[u64] {
+        &self.present
     }
 }
 
@@ -308,6 +317,7 @@ impl<T: 'static> ErasedStorage for Storage<T> {
 #[derive(Default)]
 pub struct World {
     slots: Vec<Slot>,
+    alive: Vec<u64>,
     free: Vec<u32>,
     storages: StorageMap,
     len: usize,
@@ -356,6 +366,13 @@ impl World {
         self.free
             .try_reserve_exact(capacity.saturating_sub(self.free.len()))
             .map_err(|_| SpawnError::AllocationFailed)?;
+        let words = capacity.div_ceil(64);
+        self.alive
+            .try_reserve_exact(words.saturating_sub(self.alive.len()))
+            .map_err(|_| SpawnError::AllocationFailed)?;
+        if words > self.alive.len() {
+            self.alive.resize(words, 0);
+        }
         self.prepared_entities = self.prepared_entities.max(capacity);
         Ok(())
     }
@@ -621,20 +638,30 @@ impl World {
         };
         let slot = &mut self.slots[index as usize];
         slot.alive = true;
+        let idx = index as usize;
+        let word = idx >> 6;
+        if self.alive.len() <= word {
+            self.alive.resize(word + 1, 0);
+        }
+        self.alive[word] |= 1_u64 << (idx & 63);
         let entity = Entity {
             index,
             generation: slot.generation,
         };
         self.len += 1;
-        bundle.write(self, index as usize);
+        bundle.write(self, idx);
         entity
     }
 
     /// Drops every component and invalidates the handle before reusing its slot.
     pub fn despawn(&mut self, entity: Entity) -> Result<(), Error> {
         self.validate(entity)?;
-        let slot = &mut self.slots[entity.index as usize];
+        let idx = entity.index as usize;
+        let slot = &mut self.slots[idx];
         slot.alive = false;
+        if let Some(word) = self.alive.get_mut(idx >> 6) {
+            *word &= !(1_u64 << (idx & 63));
+        }
         self.len -= 1;
         // Never wrap a generation: a fully exhausted slot is permanently retired.
         let next_generation = slot.generation.checked_add(1);
@@ -642,7 +669,7 @@ impl World {
             slot.generation = next;
         }
         for storage in self.storages.values_mut() {
-            storage.erase(entity.index as usize);
+            storage.erase(idx);
         }
         // A panicking component destructor leaves the slot retired, never recycled
         // with leftover components from the despawned entity.
@@ -730,13 +757,22 @@ impl World {
 
     pub fn remove<T: 'static>(&mut self, entity: Entity) -> Result<T, Error> {
         self.validate(entity)?;
-        self.storages
+        let idx = entity.index as usize;
+        let storage = self
+            .storages
             .get_mut(&TypeId::of::<T>())
             .and_then(|s| s.as_any_mut().downcast_mut::<Storage<T>>())
-            .and_then(|storage| storage.slots.get_mut(entity.index as usize))
+            .ok_or(Error::MissingComponent(type_name::<T>()))?;
+        let value = storage
+            .slots
+            .get_mut(idx)
             .and_then(Option::take)
             .map(RefCell::into_inner)
-            .ok_or(Error::MissingComponent(type_name::<T>()))
+            .ok_or(Error::MissingComponent(type_name::<T>()))?;
+        if let Some(word) = storage.present.get_mut(idx >> 6) {
+            *word &= !(1_u64 << (idx & 63));
+        }
+        Ok(value)
     }
 
     pub fn has<T: 'static>(&self, entity: Entity) -> bool {
@@ -1048,9 +1084,18 @@ impl World {
         self.storages.get(&id).map(|storage| &**storage)
     }
 
-    fn cell<T: 'static>(&self, index: usize) -> Option<&RefCell<T>> {
+    fn storage<T: 'static>(&self) -> Option<&Storage<T>> {
         self.erased_storage(TypeId::of::<T>())
             .and_then(|s| s.as_any().downcast_ref::<Storage<T>>())
+    }
+
+    fn presence_bits<T: 'static>(&self) -> &[u64] {
+        self.erased_storage(TypeId::of::<T>())
+            .map_or(&[], ErasedStorage::presence)
+    }
+
+    fn cell<T: 'static>(&self, index: usize) -> Option<&RefCell<T>> {
+        self.storage::<T>()
             .and_then(|storage| storage.slots.get(index))
             .and_then(Option::as_ref)
     }
@@ -1067,6 +1112,11 @@ impl World {
             storage.slots.resize_with(index + 1, || None);
         }
         storage.slots[index] = Some(RefCell::new(value));
+        let word = index >> 6;
+        if storage.present.len() <= word {
+            storage.present.resize(word + 1, 0);
+        }
+        storage.present[word] |= 1_u64 << (index & 63);
     }
 }
 
@@ -1100,21 +1150,41 @@ fn prepare_storage<T>(storage: &mut Storage<T>, capacity: usize) -> Result<(), S
         .slots
         .try_reserve_exact(capacity.saturating_sub(storage.slots.len()))
         .map_err(|_| SpawnError::AllocationFailed)?;
+    let words = capacity.div_ceil(64);
+    storage
+        .present
+        .try_reserve_exact(words.saturating_sub(storage.present.len()))
+        .map_err(|_| SpawnError::AllocationFailed)?;
     if capacity > storage.slots.len() {
         storage.slots.resize_with(capacity, || None);
+    }
+    if words > storage.present.len() {
+        storage.present.resize(words, 0);
     }
     storage.prepared = storage.prepared.max(capacity);
     Ok(())
 }
 
 mod sealed {
+    use super::World;
+
     pub trait Bundle {
         fn component_types_inline() -> [Option<(std::any::TypeId, &'static str)>; 8];
     }
-    pub trait Access {}
+    pub trait Access {
+        type State<'world>;
+        fn prepare(world: &World) -> Self::State<'_>;
+        fn word_mask(state: &Self::State<'_>, word_idx: usize) -> u64;
+    }
     pub trait CloneBundle {}
-    pub trait Query {}
-    pub trait QueryFilter {}
+    pub trait Query {
+        type State<'world>;
+        fn prepare(world: &World) -> Self::State<'_>;
+        fn word_mask(state: &Self::State<'_>, word_idx: usize) -> u64;
+    }
+    pub trait QueryFilter {
+        fn word_mask(world: &World, word_idx: usize) -> u64;
+    }
 }
 
 /// Tuple of zero to eight owned component values accepted by spawn and insert.
@@ -1287,9 +1357,27 @@ pub trait Access: sealed::Access {
     fn matches(world: &World, entity: Entity) -> bool;
     #[doc(hidden)]
     fn fetch(world: &World, entity: Entity) -> Result<Self::Item<'_>, Error>;
+    #[doc(hidden)]
+    fn fetch_prepared<'world>(
+        state: &Self::State<'world>,
+        world: &'world World,
+        index: usize,
+    ) -> Result<Self::Item<'world>, Error>;
 }
 
-impl<T: 'static> sealed::Access for &T {}
+impl<T: 'static> sealed::Access for &T {
+    type State<'world> = Option<(&'world [Option<RefCell<T>>], &'world [u64])>;
+    #[inline]
+    fn prepare(world: &World) -> Self::State<'_> {
+        world
+            .storage::<T>()
+            .map(|s| (s.slots.as_slice(), s.present.as_slice()))
+    }
+    #[inline]
+    fn word_mask(state: &Self::State<'_>, word_idx: usize) -> u64 {
+        state.map_or(0, |(_, bits)| bits.get(word_idx).copied().unwrap_or(0))
+    }
+}
 impl<T: 'static> Access for &T {
     type Item<'world> = Ref<'world, T>;
     fn info() -> Option<AccessInfo> {
@@ -1310,8 +1398,33 @@ impl<T: 'static> Access for &T {
             .try_borrow()
             .map_err(|_| Error::BorrowConflict(type_name::<T>()))
     }
+    #[inline]
+    fn fetch_prepared<'world>(
+        state: &Self::State<'world>,
+        _: &'world World,
+        index: usize,
+    ) -> Result<Self::Item<'world>, Error> {
+        state
+            .and_then(|(slots, _)| slots.get(index))
+            .and_then(Option::as_ref)
+            .ok_or(Error::MissingComponent(type_name::<T>()))?
+            .try_borrow()
+            .map_err(|_| Error::BorrowConflict(type_name::<T>()))
+    }
 }
-impl<T: 'static> sealed::Access for &mut T {}
+impl<T: 'static> sealed::Access for &mut T {
+    type State<'world> = Option<(&'world [Option<RefCell<T>>], &'world [u64])>;
+    #[inline]
+    fn prepare(world: &World) -> Self::State<'_> {
+        world
+            .storage::<T>()
+            .map(|s| (s.slots.as_slice(), s.present.as_slice()))
+    }
+    #[inline]
+    fn word_mask(state: &Self::State<'_>, word_idx: usize) -> u64 {
+        state.map_or(0, |(_, bits)| bits.get(word_idx).copied().unwrap_or(0))
+    }
+}
 impl<T: 'static> Access for &mut T {
     type Item<'world> = RefMut<'world, T>;
     fn info() -> Option<AccessInfo> {
@@ -1332,8 +1445,31 @@ impl<T: 'static> Access for &mut T {
             .try_borrow_mut()
             .map_err(|_| Error::BorrowConflict(type_name::<T>()))
     }
+    #[inline]
+    fn fetch_prepared<'world>(
+        state: &Self::State<'world>,
+        _: &'world World,
+        index: usize,
+    ) -> Result<Self::Item<'world>, Error> {
+        state
+            .and_then(|(slots, _)| slots.get(index))
+            .and_then(Option::as_ref)
+            .ok_or(Error::MissingComponent(type_name::<T>()))?
+            .try_borrow_mut()
+            .map_err(|_| Error::BorrowConflict(type_name::<T>()))
+    }
 }
-impl<T: 'static> sealed::Access for Option<&T> {}
+impl<T: 'static> sealed::Access for Option<&T> {
+    type State<'world> = Option<&'world [Option<RefCell<T>>]>;
+    #[inline]
+    fn prepare(world: &World) -> Self::State<'_> {
+        world.storage::<T>().map(|s| s.slots.as_slice())
+    }
+    #[inline]
+    fn word_mask(_: &Self::State<'_>, _: usize) -> u64 {
+        u64::MAX
+    }
+}
 impl<T: 'static> Access for Option<&T> {
     type Item<'world> = Option<Ref<'world, T>>;
     fn info() -> Option<AccessInfo> {
@@ -1353,8 +1489,33 @@ impl<T: 'static> Access for Option<&T> {
             })
             .transpose()
     }
+    #[inline]
+    fn fetch_prepared<'world>(
+        state: &Self::State<'world>,
+        _: &'world World,
+        index: usize,
+    ) -> Result<Self::Item<'world>, Error> {
+        state
+            .and_then(|slots| slots.get(index))
+            .and_then(Option::as_ref)
+            .map(|cell| {
+                cell.try_borrow()
+                    .map_err(|_| Error::BorrowConflict(type_name::<T>()))
+            })
+            .transpose()
+    }
 }
-impl<T: 'static> sealed::Access for Option<&mut T> {}
+impl<T: 'static> sealed::Access for Option<&mut T> {
+    type State<'world> = Option<&'world [Option<RefCell<T>>]>;
+    #[inline]
+    fn prepare(world: &World) -> Self::State<'_> {
+        world.storage::<T>().map(|s| s.slots.as_slice())
+    }
+    #[inline]
+    fn word_mask(_: &Self::State<'_>, _: usize) -> u64 {
+        u64::MAX
+    }
+}
 impl<T: 'static> Access for Option<&mut T> {
     type Item<'world> = Option<RefMut<'world, T>>;
     fn info() -> Option<AccessInfo> {
@@ -1373,8 +1534,31 @@ impl<T: 'static> Access for Option<&mut T> {
             })
             .transpose()
     }
+    #[inline]
+    fn fetch_prepared<'world>(
+        state: &Self::State<'world>,
+        _: &'world World,
+        index: usize,
+    ) -> Result<Self::Item<'world>, Error> {
+        state
+            .and_then(|slots| slots.get(index))
+            .and_then(Option::as_ref)
+            .map(|cell| {
+                cell.try_borrow_mut()
+                    .map_err(|_| Error::BorrowConflict(type_name::<T>()))
+            })
+            .transpose()
+    }
 }
-impl sealed::Access for Entity {}
+impl sealed::Access for Entity {
+    type State<'world> = ();
+    #[inline]
+    fn prepare(_: &World) -> Self::State<'_> {}
+    #[inline]
+    fn word_mask(_: &Self::State<'_>, _: usize) -> u64 {
+        u64::MAX
+    }
+}
 impl Access for Entity {
     type Item<'world> = Entity;
     fn info() -> Option<AccessInfo> {
@@ -1386,6 +1570,17 @@ impl Access for Entity {
     fn fetch(world: &World, entity: Entity) -> Result<Self::Item<'_>, Error> {
         world.validate(entity)?;
         Ok(entity)
+    }
+    #[inline]
+    fn fetch_prepared<'world>(
+        _: &Self::State<'world>,
+        world: &'world World,
+        index: usize,
+    ) -> Result<Self::Item<'world>, Error> {
+        Ok(Entity {
+            index: index as u32,
+            generation: world.slots[index].generation,
+        })
     }
 }
 
@@ -1423,9 +1618,25 @@ pub trait Query: sealed::Query {
     fn matches(world: &World, entity: Entity) -> bool;
     #[doc(hidden)]
     fn fetch(world: &World, entity: Entity) -> Result<Self::Item<'_>, Error>;
+    #[doc(hidden)]
+    fn fetch_prepared_item<'world>(
+        state: &Self::State<'world>,
+        world: &'world World,
+        index: usize,
+    ) -> Result<Self::Item<'world>, Error>;
 }
 
-impl<A: Access> sealed::Query for A {}
+impl<A: Access> sealed::Query for A {
+    type State<'world> = A::State<'world>;
+    #[inline]
+    fn prepare(world: &World) -> Self::State<'_> {
+        A::prepare(world)
+    }
+    #[inline]
+    fn word_mask(state: &Self::State<'_>, word_idx: usize) -> u64 {
+        A::word_mask(state, word_idx)
+    }
+}
 impl<A: Access> Query for A {
     type Item<'world> = A::Item<'world>;
     fn validate() -> Result<(), Error> {
@@ -1437,11 +1648,29 @@ impl<A: Access> Query for A {
     fn fetch(world: &World, entity: Entity) -> Result<Self::Item<'_>, Error> {
         A::fetch(world, entity)
     }
+    #[inline]
+    fn fetch_prepared_item<'world>(
+        state: &Self::State<'world>,
+        world: &'world World,
+        index: usize,
+    ) -> Result<Self::Item<'world>, Error> {
+        A::fetch_prepared(state, world, index)
+    }
 }
 
 macro_rules! query_tuple {
-    ($($name:ident),+) => {
-        impl<$($name: Access),+> sealed::Query for ($($name,)+) {}
+    ($($name:ident : $index:tt),+) => {
+        impl<$($name: Access),+> sealed::Query for ($($name,)+) {
+            type State<'world> = ($($name::State<'world>,)+);
+            #[inline]
+            fn prepare(world: &World) -> Self::State<'_> {
+                ($($name::prepare(world),)+)
+            }
+            #[inline]
+            fn word_mask(state: &Self::State<'_>, word_idx: usize) -> u64 {
+                $($name::word_mask(&state.$index, word_idx))&+
+            }
+        }
         impl<$($name: Access),+> Query for ($($name,)+) {
             type Item<'world> = ($($name::Item<'world>,)+);
             fn validate() -> Result<(), Error> {
@@ -1461,17 +1690,25 @@ macro_rules! query_tuple {
             fn fetch(world: &World, entity: Entity) -> Result<Self::Item<'_>, Error> {
                 Ok(($($name::fetch(world, entity)?,)+))
             }
+            #[inline]
+            fn fetch_prepared_item<'world>(
+                state: &Self::State<'world>,
+                world: &'world World,
+                index: usize,
+            ) -> Result<Self::Item<'world>, Error> {
+                Ok(($($name::fetch_prepared(&state.$index, world, index)?,)+))
+            }
         }
     }
 }
-query_tuple!(A);
-query_tuple!(A, B);
-query_tuple!(A, B, C);
-query_tuple!(A, B, C, D);
-query_tuple!(A, B, C, D, E);
-query_tuple!(A, B, C, D, E, F);
-query_tuple!(A, B, C, D, E, F, G);
-query_tuple!(A, B, C, D, E, F, G, H);
+query_tuple!(A: 0);
+query_tuple!(A: 0, B: 1);
+query_tuple!(A: 0, B: 1, C: 2);
+query_tuple!(A: 0, B: 1, C: 2, D: 3);
+query_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4);
+query_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5);
+query_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6);
+query_tuple!(A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6, H: 7);
 
 /// A sealed structural component-presence predicate for [`World::query_filtered`].
 ///
@@ -1528,37 +1765,75 @@ pub struct Any<F>(PhantomData<fn() -> F>);
 /// Negation of one filter within live entities. See [`QueryFilter`].
 pub struct Not<F: QueryFilter>(PhantomData<fn() -> F>);
 
-impl<T: 'static> sealed::QueryFilter for With<T> {}
+impl<T: 'static> sealed::QueryFilter for With<T> {
+    #[inline]
+    fn word_mask(world: &World, word_idx: usize) -> u64 {
+        world
+            .presence_bits::<T>()
+            .get(word_idx)
+            .copied()
+            .unwrap_or(0)
+    }
+}
 impl<T: 'static> QueryFilter for With<T> {
     fn matches(world: &World, entity: Entity) -> bool {
         world.has::<T>(entity)
     }
 }
-impl<T: 'static> sealed::QueryFilter for Without<T> {}
+impl<T: 'static> sealed::QueryFilter for Without<T> {
+    #[inline]
+    fn word_mask(world: &World, word_idx: usize) -> u64 {
+        !world
+            .presence_bits::<T>()
+            .get(word_idx)
+            .copied()
+            .unwrap_or(0)
+    }
+}
 impl<T: 'static> QueryFilter for Without<T> {
     fn matches(world: &World, entity: Entity) -> bool {
         world.contains(entity) && !world.has::<T>(entity)
     }
 }
-impl<F: QueryFilter> sealed::QueryFilter for Not<F> {}
+impl<F: QueryFilter> sealed::QueryFilter for Not<F> {
+    #[inline]
+    fn word_mask(world: &World, word_idx: usize) -> u64 {
+        !F::word_mask(world, word_idx)
+    }
+}
 impl<F: QueryFilter> QueryFilter for Not<F> {
     fn matches(world: &World, entity: Entity) -> bool {
         world.contains(entity) && !F::matches(world, entity)
     }
 }
-impl sealed::QueryFilter for () {}
+impl sealed::QueryFilter for () {
+    #[inline]
+    fn word_mask(_: &World, _: usize) -> u64 {
+        u64::MAX
+    }
+}
 impl QueryFilter for () {
     fn matches(world: &World, entity: Entity) -> bool {
         world.contains(entity)
     }
 }
-impl sealed::QueryFilter for All<()> {}
+impl sealed::QueryFilter for All<()> {
+    #[inline]
+    fn word_mask(_: &World, _: usize) -> u64 {
+        u64::MAX
+    }
+}
 impl QueryFilter for All<()> {
     fn matches(world: &World, entity: Entity) -> bool {
         world.contains(entity)
     }
 }
-impl sealed::QueryFilter for Any<()> {}
+impl sealed::QueryFilter for Any<()> {
+    #[inline]
+    fn word_mask(_: &World, _: usize) -> u64 {
+        0
+    }
+}
 impl QueryFilter for Any<()> {
     fn matches(_: &World, _: Entity) -> bool {
         false
@@ -1567,19 +1842,34 @@ impl QueryFilter for Any<()> {
 
 macro_rules! filter_tuple {
     ($($name:ident),+) => {
-        impl<$($name: QueryFilter),+> sealed::QueryFilter for ($($name,)+) {}
+        impl<$($name: QueryFilter),+> sealed::QueryFilter for ($($name,)+) {
+            #[inline]
+            fn word_mask(world: &World, word_idx: usize) -> u64 {
+                $($name::word_mask(world, word_idx))&+
+            }
+        }
         impl<$($name: QueryFilter),+> QueryFilter for ($($name,)+) {
             fn matches(world: &World, entity: Entity) -> bool {
                 $($name::matches(world, entity))&&+
             }
         }
-        impl<$($name: QueryFilter),+> sealed::QueryFilter for All<($($name,)+)> {}
+        impl<$($name: QueryFilter),+> sealed::QueryFilter for All<($($name,)+)> {
+            #[inline]
+            fn word_mask(world: &World, word_idx: usize) -> u64 {
+                $($name::word_mask(world, word_idx))&+
+            }
+        }
         impl<$($name: QueryFilter),+> QueryFilter for All<($($name,)+)> {
             fn matches(world: &World, entity: Entity) -> bool {
                 <($($name,)+) as QueryFilter>::matches(world, entity)
             }
         }
-        impl<$($name: QueryFilter),+> sealed::QueryFilter for Any<($($name,)+)> {}
+        impl<$($name: QueryFilter),+> sealed::QueryFilter for Any<($($name,)+)> {
+            #[inline]
+            fn word_mask(world: &World, word_idx: usize) -> u64 {
+                $($name::word_mask(world, word_idx))|+
+            }
+        }
         impl<$($name: QueryFilter),+> QueryFilter for Any<($($name,)+)> {
             fn matches(world: &World, entity: Entity) -> bool {
                 $($name::matches(world, entity))||+
@@ -1608,7 +1898,10 @@ impl<'world, Q: Query, F: QueryFilter> QueryBorrow<'world, Q, F> {
     pub fn try_iter(&self) -> TryQueryIter<'world, Q, F> {
         TryQueryIter {
             world: self.world,
+            q_state: Q::prepare(self.world),
             cursor: 0,
+            word_idx: 0,
+            current_word: 0,
             marker: PhantomData,
         }
     }
@@ -1637,24 +1930,76 @@ impl<'world, Q: Query, F: QueryFilter> IntoIterator for QueryBorrow<'world, Q, F
 
 pub struct TryQueryIter<'world, Q: Query, F: QueryFilter = ()> {
     world: &'world World,
+    q_state: Q::State<'world>,
     cursor: usize,
-    marker: PhantomData<fn() -> (Q, F)>,
+    word_idx: usize,
+    current_word: u64,
+    marker: PhantomData<fn() -> F>,
 }
 impl<'world, Q: Query, F: QueryFilter> Iterator for TryQueryIter<'world, Q, F> {
     type Item = Result<Q::Item<'world>, Error>;
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        while let Some(slot) = self.world.slots.get(self.cursor) {
-            let entity = Entity {
-                index: self.cursor as u32,
-                generation: slot.generation,
-            };
-            self.cursor += 1;
-            // Match structural filters and the entire tuple before any borrow.
-            if slot.alive && F::matches(self.world, entity) && Q::matches(self.world, entity) {
-                return Some(Q::fetch(self.world, entity));
+        let word_len = self.world.alive.len();
+        while self.current_word == 0 {
+            if self.word_idx >= word_len {
+                self.cursor = self.world.slots.len();
+                return None;
+            }
+            let w = self.word_idx;
+            self.word_idx += 1;
+            let alive = self.world.alive[w];
+            if alive != 0 {
+                let qmask = alive & Q::word_mask(&self.q_state, w);
+                if qmask != 0 {
+                    let mask = qmask & F::word_mask(self.world, w);
+                    if mask != 0 {
+                        self.current_word = mask;
+                        break;
+                    }
+                }
             }
         }
-        None
+        let bit = self.current_word.trailing_zeros() as usize;
+        self.current_word &= self.current_word - 1;
+        let index = ((self.word_idx - 1) << 6) | bit;
+        self.cursor = index + 1;
+        Some(Q::fetch_prepared_item(&self.q_state, self.world, index))
+    }
+    #[inline]
+    fn fold<B, Fold>(self, mut accum: B, mut f: Fold) -> B
+    where
+        Fold: FnMut(B, Self::Item) -> B,
+    {
+        let world = self.world;
+        let q_state = &self.q_state;
+        if self.current_word != 0 {
+            let base = (self.word_idx - 1) << 6;
+            let mut mask = self.current_word;
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                accum = f(accum, Q::fetch_prepared_item(q_state, world, base | bit));
+            }
+        }
+        let alive_words = &world.alive;
+        for (w, &alive) in alive_words.iter().enumerate().skip(self.word_idx) {
+            if alive == 0 {
+                continue;
+            }
+            let qmask = alive & Q::word_mask(q_state, w);
+            if qmask == 0 {
+                continue;
+            }
+            let mut mask = qmask & F::word_mask(world, w);
+            let base = w << 6;
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                accum = f(accum, Q::fetch_prepared_item(q_state, world, base | bit));
+            }
+        }
+        accum
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
         (0, Some(self.world.slots.len().saturating_sub(self.cursor)))
@@ -1667,10 +2012,20 @@ pub struct QueryIter<'world, Q: Query, F: QueryFilter = ()> {
 }
 impl<'world, Q: Query, F: QueryFilter> Iterator for QueryIter<'world, Q, F> {
     type Item = Q::Item<'world>;
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         self.inner
             .next()
             .map(|item| item.unwrap_or_else(|error| panic!("{error}")))
+    }
+    #[inline]
+    fn fold<B, Fold>(self, accum: B, mut f: Fold) -> B
+    where
+        Fold: FnMut(B, Self::Item) -> B,
+    {
+        self.inner.fold(accum, |acc, item| {
+            f(acc, item.unwrap_or_else(|error| panic!("{error}")))
+        })
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.inner.size_hint()
