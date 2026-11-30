@@ -19,9 +19,18 @@ const failures=[];
 function check(ok, message) { if(!ok && process.env.GLYPH_AUDIT){failures.push(message);console.error('GLYPH FAILURE',message);}else assert.ok(ok,message); }
 const bytes = readFileSync(path), module = new WebAssembly.Module(bytes);
 console.log('Wasm SHA256', createHash('sha256').update(bytes).digest('hex'));
-// Lit pixels per modern-face glyph, parsed from the authored pixel art.
-const art = readFileSync(join(source,'crates/ferravex-render/src/font_modern.rs'),'utf8').split('const ART: &str = r#"')[1].split('\n"#;')[0];
-const lit = new Map();{let current=null;for(const line of art.split('\n')){const head=line.match(/^(\S) \d+$/u);if(head){current=head[1];lit.set(current,0);}else if(current&&/^[#.]+$/.test(line))lit.set(current,lit.get(current)+[...line].filter(c=>c==='#').length);}}
+// Lit pixels per modern-face glyph, parsed from the packed bitmap table.
+const baseSrc = readFileSync(join(source,'crates/ferravex-render/src/font_modern.rs'),'utf8').split('const BASE: &[(char, u8, u8, &[u16])] = &[')[1].split('\n];')[0];
+const lit = new Map();
+for (const m of baseSrc.matchAll(/\(\s*'((?:\\.|[^'\\]))',\s*\d+,\s*\d+,\s*&\[([^\]]*)\],?\s*\)/gu)) {
+  const ch = m[1].startsWith('\\') ? m[1][1] : m[1];
+  let count = 0;
+  for (const hex of m[2].matchAll(/0x[0-9a-fA-F]+/g)) {
+    let bits = Number.parseInt(hex[0], 16);
+    while (bits) { bits &= bits - 1; count++; }
+  }
+  lit.set(ch, count);
+}
 assert.ok(lit.get('A')>10&&lit.get('·')>0&&lit.get('$')>0,'modern face art parsed');
 const cream=[.95,.91,.78,1], amber=[.93,.70,.34,1], mist=[.72,.84,.84,1], ink=[.10,.20,.22,1], line=[.62,.86,.84,.22], postBlue=[.33,.58,.78,1], coral=[.82,.36,.23,1], mint=[.56,.92,.74,1];
 const same=(a,b)=>a.every((n,i)=>Math.abs(n-b[i])<1e-5);
