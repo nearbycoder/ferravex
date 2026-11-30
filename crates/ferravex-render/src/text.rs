@@ -29,6 +29,30 @@
 //! ```
 use crate::{Color, font, font_modern, shapes::Sink};
 
+/// Look up a single glyph's `(width, rows)` in the built-in [`FontFace::Modern`]
+/// bitmap face (13 rows, baseline under row 10, bit `width - 1 - col` lit).
+///
+/// ```
+/// let (w, rows) = ferravex_render::text::modern_glyph('0').unwrap();
+/// assert_eq!(w, 5);
+/// assert_ne!(rows[3], 0);
+/// ```
+#[inline]
+pub fn modern_glyph(c: char) -> Option<(u8, [u16; 13])> {
+    font_modern::TABLE.get(c).map(|g| (g.width, g.rows))
+}
+
+/// Kerning adjustment in font pixels between two adjacent [`FontFace::Modern`] glyphs.
+///
+/// ```
+/// assert_eq!(ferravex_render::text::modern_kerning('T', 'o'), -1);
+/// assert_eq!(ferravex_render::text::modern_kerning('A', 'B'), 0);
+/// ```
+#[inline]
+pub fn modern_kerning(left: char, right: char) -> i8 {
+    font_modern::kerning(left, right)
+}
+
 /// Bitmap typeface for [`TextStyle`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FontFace {

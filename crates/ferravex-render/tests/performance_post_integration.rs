@@ -1,48 +1,9 @@
 //! The optimized immediate path must keep post/glow frame state and modern HUD
 //! drawing allocation-free when the world and HUD share one frame.
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-};
 
-thread_local! {
-    static RECORD: Cell<bool> = const { Cell::new(false) };
-    static CALLS: Cell<usize> = const { Cell::new(0) };
-}
-struct Allocator;
-fn allocated(pointer: *mut u8) {
-    if !pointer.is_null() {
-        let _ = RECORD.try_with(|record| {
-            if record.get() {
-                let _ = CALLS.try_with(|calls| calls.set(calls.get() + 1));
-            }
-        });
-    }
-}
-// SAFETY: Each operation preserves System's allocation/deallocation contract;
-// the thread-local accounting is nonallocating and tolerates TLS destruction.
-unsafe impl GlobalAlloc for Allocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc(layout) };
-        allocated(pointer);
-        pointer
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc_zeroed(layout) };
-        allocated(pointer);
-        pointer
-    }
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        let pointer = unsafe { System.realloc(pointer, layout, size) };
-        allocated(pointer);
-        pointer
-    }
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(pointer, layout) }
-    }
-}
 #[global_allocator]
-static ALLOCATOR: Allocator = Allocator;
+static ALLOCATOR: ferravex_core::telemetry::LocalAllocCounter =
+    ferravex_core::telemetry::LocalAllocCounter;
 
 #[test]
 fn optimized_world_glow_and_modern_hud_preserve_boundaries_without_allocating() {
@@ -98,12 +59,11 @@ fn optimized_world_glow_and_modern_hud_preserve_boundaries_without_allocating() 
     for _ in 0..4 {
         draw();
     }
-    CALLS.with(|calls| calls.set(0));
-    RECORD.with(|record| record.set(true));
+    let _alloc_scope = ferravex_core::telemetry::ThreadAllocScope::begin();
     for _ in 0..180 {
         draw();
     }
-    RECORD.with(|record| record.set(false));
-    assert_eq!(CALLS.with(Cell::get), 0);
+    let _alloc_calls = _alloc_scope.finish();
+    assert_eq!(_alloc_calls, 0);
     post::set_post_fx(PostFx::off());
 }

@@ -3,40 +3,11 @@ use ferravex_physics::character::{
     Character, CharacterSettings, CharacterShape, Clearance, ClearanceError, JumpState, Obstacle,
     ObstacleShape, QueryBounds, Support, Terrain, check_clearance,
 };
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-struct CountingAllocator;
-thread_local! {
-    static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
-}
-fn record_allocation() {
-    let _ = ALLOCATIONS.try_with(|count| {
-        if let Some(value) = count.get() {
-            count.set(Some(value + 1));
-        }
-    });
-}
-// Forward the allocator contract unchanged; only count calls on the test thread.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record_allocation();
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record_allocation();
-        unsafe { System.alloc_zeroed(layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        record_allocation();
-        unsafe { System.realloc(ptr, layout, size) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+static ALLOCATOR: ferravex_core::telemetry::LocalAllocCounter =
+    ferravex_core::telemetry::LocalAllocCounter;
 
 fn shapes(height: f32) -> [CharacterShape; 2] {
     [
@@ -463,13 +434,13 @@ fn query_and_transition_success_and_failures_allocate_nothing_with_slice_terrain
     for mut shape in shapes(1.) {
         let c = motor();
         let world = [ceiling(9, 1.4)];
-        ALLOCATIONS.with(|count| count.set(Some(0)));
+        let _alloc_scope = ferravex_core::telemetry::ThreadAllocScope::begin();
         let clear = check_clearance(&world[..], shape, c.position, u32::MAX, 1);
         let changed = c.try_set_height(&world[..], &mut shape, 0.8, u32::MAX, 1);
         let blocked = c.try_set_height(&world[..], &mut shape, 1.8, u32::MAX, 1);
         let exhausted = c.try_set_height(&world[..], &mut shape, 1.8, u32::MAX, 0);
         let invalid = c.try_set_height(&world[..], &mut shape, f32::NAN, u32::MAX, 1);
-        let allocations = ALLOCATIONS.with(|count| count.replace(None).unwrap());
+        let allocations = _alloc_scope.finish();
         assert_eq!(allocations, 0);
         assert!(clear.is_ok());
         assert!(changed.is_ok());

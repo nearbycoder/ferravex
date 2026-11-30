@@ -1,66 +1,14 @@
 //! Allocation checks through the registered core and application APIs.
 use ferravex_core::{FixedClock, TickContext, session::GameSession};
 use ferravex_engine::app::{App, AppControl, Game};
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-    hint::black_box,
-};
-
-thread_local! {
-    static RECORD: Cell<bool> = const { Cell::new(false) };
-    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
-}
-
-struct CountingAllocator;
-
-fn count_allocation() {
-    let _ = RECORD.try_with(|record| {
-        if record.get() {
-            let _ = ALLOCATIONS.try_with(|count| count.set(count.get().saturating_add(1)));
-        }
-    });
-}
-
-// SAFETY: All allocation operations forward unchanged arguments/results to
-// System. The counters are allocation-free thread locals and tolerate teardown.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count_allocation();
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        count_allocation();
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        count_allocation();
-        unsafe { System.realloc(pointer, layout, size) }
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(pointer, layout) }
-    }
-}
+use std::hint::black_box;
 
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+static ALLOCATOR: ferravex_core::telemetry::LocalAllocCounter =
+    ferravex_core::telemetry::LocalAllocCounter;
 
 fn allocations_during(run: impl FnOnce()) -> usize {
-    struct StopRecording;
-    impl Drop for StopRecording {
-        fn drop(&mut self) {
-            RECORD.with(|record| record.set(false));
-        }
-    }
-    ALLOCATIONS.with(|count| count.set(0));
-    RECORD.with(|record| record.set(true));
-    let stop = StopRecording;
-    run();
-    drop(stop);
-    ALLOCATIONS.with(Cell::get)
+    ferravex_core::telemetry::count_thread_allocations(run).1
 }
 
 #[test]

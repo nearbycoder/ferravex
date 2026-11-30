@@ -1,20 +1,11 @@
-//! A CPU port of the engine's mixed-case Modern pixel face for the software
-//! raster. Glyph art is copied (ASCII plus a few symbols) from
-//! `ferravex-render`'s `font_modern.rs` into `modern_glyphs.txt` and parsed once
-//! into fixed tables; drawing and measuring never allocate.
-//!
-//! Cells are 13 rows: the baseline sits under row 10, capitals span rows 3–10
-//! and descenders use rows 11–12. Glyphs are proportional and advance by their
-//! width plus one spacing column; digits share a 5-pixel width.
-use std::sync::OnceLock;
+//! CPU text measurement and lookup backed by `ferravex-render`'s shared
+//! `FontFace::Modern` bitmap face (no duplicate glyph table or runtime parser).
+use ferravex_engine::render::text::{modern_glyph, modern_kerning};
 
 pub(crate) const ROWS: usize = 13;
 /// Rows from the top of a cell to the baseline.
 pub(crate) const ASCENT: i32 = 11;
-/// Capital height in font pixels.
 const SPACE_WIDTH: u8 = 3;
-const ART: &str = include_str!("modern_glyphs.txt");
-const EXTRAS: usize = 8;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Glyph {
@@ -23,83 +14,14 @@ pub(crate) struct Glyph {
     pub rows: [u16; ROWS],
 }
 
-struct Table {
-    ascii: [Option<Glyph>; 128],
-    extras: [(char, Glyph); EXTRAS],
-}
-
-fn table() -> &'static Table {
-    static TABLE: OnceLock<Table> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut table = Table {
-            ascii: [None; 128],
-            extras: [('\0', Glyph::default()); EXTRAS],
-        };
-        table.ascii[' ' as usize] = Some(Glyph {
-            width: SPACE_WIDTH,
-            rows: [0; ROWS],
-        });
-        let mut extras = 0;
-        let mut current: Option<(char, Glyph, usize)> = None;
-        let mut store = |entry: Option<(char, Glyph, usize)>, table: &mut Table| {
-            if let Some((ch, glyph, _)) = entry {
-                if (ch as u32) < 128 {
-                    table.ascii[ch as usize] = Some(glyph);
-                } else if extras < EXTRAS {
-                    table.extras[extras] = (ch, glyph);
-                    extras += 1;
-                }
-            }
-        };
-        for line in ART.lines().filter(|l| !l.is_empty()) {
-            if let Some((head, top)) = line.rsplit_once(' ') {
-                store(current.take(), &mut table);
-                let ch = head.chars().next().expect("glyph header");
-                current = Some((ch, Glyph::default(), top.parse().expect("glyph top row")));
-            } else if let Some((_, glyph, row)) = &mut current {
-                glyph.width = line.len() as u8;
-                let mut bits = 0;
-                for byte in line.bytes() {
-                    bits = bits << 1 | u16::from(byte == b'#');
-                }
-                if *row < ROWS {
-                    glyph.rows[*row] = bits;
-                }
-                *row += 1;
-            }
-        }
-        store(current, &mut table);
-        table
-    })
-}
-
+#[inline]
 pub(crate) fn glyph(c: char) -> Option<Glyph> {
-    let table = table();
-    if (c as u32) < 128 {
-        return table.ascii[c as usize];
-    }
-    table
-        .extras
-        .iter()
-        .find(|(ch, _)| *ch == c)
-        .map(|(_, g)| *g)
+    modern_glyph(c).map(|(width, rows)| Glyph { width, rows })
 }
 
-/// Kerning adjustment in font pixels for an ordered pair (ported as-is).
+#[inline]
 pub(crate) fn kerning(left: char, right: char) -> i32 {
-    let tight_right = matches!(right, '.' | ',' | '…');
-    match left {
-        'T' => -i32::from(
-            matches!(
-                right,
-                'a' | 'c' | 'e' | 'g' | 'm' | 'n' | 'o' | 'p' | 'q' | 'r' | 's'
-            ) || matches!(right, 'u' | 'v' | 'w' | 'x' | 'y' | 'z' | '.' | ','),
-        ),
-        'L' => -i32::from(matches!(right, 'T' | 'V' | 'Y' | '\'' | '"')),
-        'F' | 'P' | 'r' => -i32::from(tight_right),
-        'V' | 'W' | 'Y' => -i32::from(tight_right || matches!(right, 'a' | 'c' | 'e' | 'o')),
-        _ => 0,
-    }
+    i32::from(modern_kerning(left, right))
 }
 
 /// Applies the display case used for Modern body copy: authored ALL-CAPS

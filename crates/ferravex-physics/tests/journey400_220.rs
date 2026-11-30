@@ -1,37 +1,6 @@
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
-
-struct CountingAllocator;
-thread_local! {
-    static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
-}
-fn record_allocation() {
-    let _ = ALLOCATIONS.try_with(|count| {
-        if let Some(value) = count.get() {
-            count.set(Some(value + 1));
-        }
-    });
-}
-// Count only this test thread, so concurrently running tests cannot interfere.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record_allocation();
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record_allocation();
-        unsafe { System.alloc_zeroed(layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        record_allocation();
-        unsafe { System.realloc(ptr, layout, size) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+static ALLOCATOR: ferravex_core::telemetry::LocalAllocCounter =
+    ferravex_core::telemetry::LocalAllocCounter;
 
 macro_rules! overlap_tests {
     ($module:ident, $dim:literal, $quarter_turn:expr) => {
@@ -418,7 +387,7 @@ macro_rules! overlap_tests {
                 let before = format!("{:?}{:?}", world.bodies, world.colliders);
                 let sleep = world.sleep_stats();
                 let mut output = [None; 2];
-                super::ALLOCATIONS.with(|count| count.set(Some(0)));
+                let _alloc_scope = ferravex_core::telemetry::ThreadAllocScope::begin();
                 let result = world.overlap_sphere_into(
                     point(0., 0.),
                     0.5,
@@ -432,7 +401,7 @@ macro_rules! overlap_tests {
                     QueryOptions::new(0.),
                     &mut output,
                 );
-                let count = super::ALLOCATIONS.with(|count| count.replace(None).unwrap());
+                let count = _alloc_scope.finish();
                 assert_eq!(count, 0);
                 assert_eq!(result.unwrap().total, 1);
                 assert!(nearest.is_some());

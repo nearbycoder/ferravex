@@ -1,10 +1,6 @@
 use ferravex_play::ui::{HUD_REGION_CAPACITY, HudEdge, HudLayoutError, HudRegions, Rect};
 use ferravex_render::{Camera, Touch, TouchPhase, Vec2, canvas::Canvas2D, vec2};
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-    hint::black_box,
-};
+use std::hint::black_box;
 
 fn rect(min: [f32; 2], size: [f32; 2]) -> Rect {
     Rect { min, size }
@@ -343,53 +339,17 @@ fn full_hud_capacity_and_failed_reservation_leave_fitted_canvas_unchanged() {
     );
 }
 
-thread_local! {
-    static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
-}
-struct CountingAllocator;
-fn allocated(pointer: *mut u8) {
-    if !pointer.is_null() {
-        let _ = ALLOCATIONS.try_with(|counter| {
-            if let Some(count) = counter.get() {
-                counter.set(Some(count + 1));
-            }
-        });
-    }
-}
-// SAFETY: System receives the original allocator arguments unchanged. The
-// thread-local counter allocates nothing and tolerates thread teardown.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc(layout) };
-        allocated(pointer);
-        pointer
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc_zeroed(layout) };
-        allocated(pointer);
-        pointer
-    }
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        let pointer = unsafe { System.realloc(pointer, layout, size) };
-        allocated(pointer);
-        pointer
-    }
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(pointer, layout) };
-    }
-}
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+static ALLOCATOR: ferravex_core::telemetry::LocalAllocCounter =
+    ferravex_core::telemetry::LocalAllocCounter;
 
 #[test]
 fn checked_fit_adapter_camera_and_pointer_paths_allocate_nothing() {
     struct StopCounting;
     impl Drop for StopCounting {
-        fn drop(&mut self) {
-            ALLOCATIONS.with(|counter| counter.set(None));
-        }
+        fn drop(&mut self) {}
     }
-    ALLOCATIONS.with(|counter| counter.set(Some(0)));
+    let _alloc_scope = ferravex_core::telemetry::ThreadAllocScope::begin();
     let guard = StopCounting;
     for _ in 0..64 {
         let screen = black_box(vec2(800., 600.));
@@ -407,7 +367,7 @@ fn checked_fit_adapter_camera_and_pointer_paths_allocate_nothing() {
         assert!(Canvas2D::try_fit(Vec2::ZERO, screen).is_err());
         hud.clear();
     }
-    let count = ALLOCATIONS.with(|counter| counter.get().unwrap());
+    let count = _alloc_scope.finish();
     drop(guard);
     assert_eq!(count, 0);
 }

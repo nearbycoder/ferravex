@@ -14,10 +14,6 @@ use ferravex_render::{
     },
     prelude::Vec3,
 };
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-};
 
 const FIRE: CueCategory = CueCategory {
     key: 1,
@@ -190,41 +186,12 @@ fn fixed_tick_accepted_burst_one_flush_empty_pause_reset_and_real_retry() {
     assert_eq!(audio::stats().active, 0);
 }
 
-thread_local! { static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) }; }
-struct CountingAllocator;
-fn allocated() {
-    let _ = ALLOCATIONS.try_with(|count| {
-        if let Some(n) = count.get() {
-            count.set(Some(n + 1));
-        }
-    });
-}
-// SAFETY: Unchanged allocator arguments and results are forwarded to System.
-// The thread-local counter uses Cell and does not allocate or retain pointers.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        allocated();
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        allocated();
-        unsafe { System.alloc_zeroed(layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        allocated();
-        unsafe { System.realloc(ptr, layout, size) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+static ALLOCATOR: ferravex_core::telemetry::LocalAllocCounter =
+    ferravex_core::telemetry::LocalAllocCounter;
 struct StopCounting;
 impl Drop for StopCounting {
-    fn drop(&mut self) {
-        ALLOCATIONS.with(|count| count.set(None));
-    }
+    fn drop(&mut self) {}
 }
 
 #[test]
@@ -262,12 +229,12 @@ fn warmed_collection_flush_cancel_pause_reset_and_pcm_allocate_nothing() {
         assert!(pcm.iter().flatten().all(|v| v.is_finite()));
     };
     run(&mut owner);
-    ALLOCATIONS.with(|count| count.set(Some(0)));
+    let _alloc_scope = ferravex_core::telemetry::ThreadAllocScope::begin();
     let guard = StopCounting;
     for _ in 0..128 {
         run(&mut owner);
     }
-    let count = ALLOCATIONS.with(|count| count.get().unwrap());
+    let count = _alloc_scope.finish();
     drop(guard);
     assert_eq!(count, 0);
 }

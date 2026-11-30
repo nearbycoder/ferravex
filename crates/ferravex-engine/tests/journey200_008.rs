@@ -1,51 +1,9 @@
 use ferravex_engine::bitset::BitSet;
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-    hint::black_box,
-};
-
-thread_local! {
-    static RECORD: Cell<bool> = const { Cell::new(false) };
-    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
-}
-
-struct CountingAllocator;
-
-fn record_allocation() {
-    let _ = RECORD.try_with(|enabled| {
-        if enabled.get() {
-            let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
-        }
-    });
-}
-
-// SAFETY: Every allocation and deallocation forwards the same arguments and
-// return value to System. The counters are allocation-free thread locals and
-// ignore teardown-time TLS access failures.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record_allocation();
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record_allocation();
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        record_allocation();
-        unsafe { System.realloc(pointer, layout, size) }
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(pointer, layout) }
-    }
-}
+use std::hint::black_box;
 
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+static ALLOCATOR: ferravex_core::telemetry::LocalAllocCounter =
+    ferravex_core::telemetry::LocalAllocCounter;
 
 #[test]
 fn bitset_updates_and_lazy_algebra_allocate_nothing_after_construction() {
@@ -61,8 +19,7 @@ fn bitset_updates_and_lazy_algebra_allocate_nothing_after_construction() {
         b.set(index, true);
     }
 
-    ALLOCATIONS.with(|count| count.set(0));
-    RECORD.with(|enabled| enabled.set(true));
+    let _alloc_scope = ferravex_core::telemetry::ThreadAllocScope::begin();
     for _ in 0..128 {
         let a = black_box(&a);
         let b = black_box(&b);
@@ -95,6 +52,6 @@ fn bitset_updates_and_lazy_algebra_allocate_nothing_after_construction() {
         assert!(!scratch.difference_with(&mismatch));
         assert!(scratch.iter().eq([0, 64, 127]));
     }
-    RECORD.with(|enabled| enabled.set(false));
-    assert_eq!(ALLOCATIONS.with(Cell::get), 0);
+    let _alloc_calls = _alloc_scope.finish();
+    assert_eq!(_alloc_calls, 0);
 }

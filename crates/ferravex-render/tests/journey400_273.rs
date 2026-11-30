@@ -2,10 +2,6 @@ use ferravex_render::ui::{
     TextStyle, Ui, UiError, UiRect, Viewport,
     text_layout::{LineLimit, TextBlockMetrics, WrappedText},
 };
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-};
 
 #[test]
 fn borrowed_spans_preserve_existing_whitespace_newline_and_utf8_rules() {
@@ -189,38 +185,9 @@ fn multiparagraph_briefing_reflows_at_320_units_and_cursors_restart() {
     assert_eq!(report, layout.measure());
 }
 
-thread_local! {
-    static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
-}
-struct CountingAllocator;
-fn count_allocation() {
-    let _ = ALLOCATIONS.try_with(|count| {
-        if let Some(value) = count.get() {
-            count.set(Some(value + 1));
-        }
-    });
-}
-// SAFETY: All allocation operations forward their original arguments to System;
-// the thread-local counter stores only a number and performs no allocation.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count_allocation();
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        count_allocation();
-        unsafe { System.alloc_zeroed(layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        count_allocation();
-        unsafe { System.realloc(ptr, layout, size) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+static ALLOCATOR: ferravex_core::telemetry::LocalAllocCounter =
+    ferravex_core::telemetry::LocalAllocCounter;
 
 #[test]
 fn layout_and_reused_ui_queuing_allocate_nothing_and_large_sources_remain_borrowed() {
@@ -229,7 +196,7 @@ fn layout_and_reused_ui_queuing_allocate_nothing_and_large_sources_remain_borrow
     let mut ui = Ui::new();
     let viewport = Viewport::responsive([320., 240.], [0.; 4]).unwrap();
     let reserved = ui.reserved_bytes();
-    ALLOCATIONS.with(|count| count.set(Some(0)));
+    let _alloc_scope = ferravex_core::telemetry::ThreadAllocScope::begin();
     let report = WrappedText::new(&large, 30., 8.)
         .unwrap()
         .with_limit(LineLimit::Ellipsis(2))
@@ -260,7 +227,7 @@ fn layout_and_reused_ui_queuing_allocate_nothing_and_large_sources_remain_borrow
             .unwrap();
         }
     }
-    let allocations = ALLOCATIONS.with(|count| count.replace(None).unwrap());
+    let allocations = _alloc_scope.finish();
     assert_eq!(allocations, 0);
     assert_eq!(ui.reserved_bytes(), reserved);
     assert_eq!(report.line_count, 30_000);
@@ -316,11 +283,11 @@ fn wrapped_paint_with_clips_and_ellipsis_allocates_nothing_after_warmup() {
     for index in 0..30 {
         draw(index);
     }
-    ALLOCATIONS.with(|count| count.set(Some(0)));
+    let _alloc_scope = ferravex_core::telemetry::ThreadAllocScope::begin();
     for index in 0..300 {
         draw(index);
     }
-    let allocations = ALLOCATIONS.with(|count| count.replace(None).unwrap());
+    let allocations = _alloc_scope.finish();
     assert_eq!(allocations, 0);
     assert_eq!(ui.reserved_bytes(), reserved);
 }

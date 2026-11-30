@@ -13,10 +13,6 @@ use ferravex_render::{
         text_layout::LineLimit,
     },
 };
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-};
 
 const BOUNDS: UiRect = UiRect {
     min: [8., 12.],
@@ -554,45 +550,12 @@ fn modal_command_text_and_vertex_exhaustion_roll_back_inspection_and_known_ids()
     );
 }
 
-thread_local! { static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) }; }
-struct Allocator;
-fn counted(pointer: *mut u8) {
-    if !pointer.is_null() {
-        let _ = ALLOCATIONS.try_with(|count| {
-            if let Some(n) = count.get() {
-                count.set(Some(n + 1));
-            }
-        });
-    }
-}
-// SAFETY: Forward System's unchanged contract; TLS counting does not allocate.
-unsafe impl GlobalAlloc for Allocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc(layout) };
-        counted(p);
-        p
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc_zeroed(layout) };
-        counted(p);
-        p
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        let p = unsafe { System.realloc(p, l, n) };
-        counted(p);
-        p
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        unsafe { System.dealloc(p, l) };
-    }
-}
 #[global_allocator]
-static ALLOCATOR: Allocator = Allocator;
+static ALLOCATOR: ferravex_core::telemetry::LocalAllocCounter =
+    ferravex_core::telemetry::LocalAllocCounter;
 struct StopCounting;
 impl Drop for StopCounting {
-    fn drop(&mut self) {
-        ALLOCATIONS.with(|count| count.set(None));
-    }
+    fn drop(&mut self) {}
 }
 
 #[test]
@@ -653,12 +616,12 @@ fn warmed_real_frames_layout_scroll_rollback_fallback_inspection_and_paint_do_no
         for frame in 0..6 {
             run(frame);
         }
-        ALLOCATIONS.with(|count| count.set(Some(0)));
+        let _alloc_scope = ferravex_core::telemetry::ThreadAllocScope::begin();
         let guard = StopCounting;
         for frame in 6..306 {
             run(frame);
         }
-        let calls = ALLOCATIONS.with(|count| count.get().unwrap());
+        let calls = _alloc_scope.finish();
         drop(guard);
         assert_eq!(calls, 0);
         assert_eq!(ui.reserved_bytes(), reserved);

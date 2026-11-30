@@ -17,10 +17,6 @@ use ferravex_render::{
     },
     vec2,
 };
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-};
 
 #[test]
 fn defaults_and_all_valid_scale_contrast_combinations_use_real_validated_tokens() {
@@ -271,40 +267,12 @@ fn live_reflow_rebuilds_full_labels_and_the_same_paint_hit_touch_rectangles() {
     assert!(compose(&mut ui, Viewport::responsive([1., 640.], [0.; 4]).unwrap()).is_err());
 }
 
-thread_local! { static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) }; }
-struct CountingAllocator;
-fn allocated() {
-    let _ = ALLOCATIONS.try_with(|c| {
-        if let Some(n) = c.get() {
-            c.set(Some(n + 1));
-        }
-    });
-}
-// SAFETY: Forward unchanged allocator arguments/results; TLS accounting does not allocate.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        allocated();
-        unsafe { System.alloc(l) }
-    }
-    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        allocated();
-        unsafe { System.alloc_zeroed(l) }
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        allocated();
-        unsafe { System.realloc(p, l, n) }
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        unsafe { System.dealloc(p, l) }
-    }
-}
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+static ALLOCATOR: ferravex_core::telemetry::LocalAllocCounter =
+    ferravex_core::telemetry::LocalAllocCounter;
 struct StopCounting;
 impl Drop for StopCounting {
-    fn drop(&mut self) {
-        ALLOCATIONS.with(|c| c.set(None));
-    }
+    fn drop(&mut self) {}
 }
 #[test]
 fn warmed_live_ui_apply_validate_reflow_and_paint_do_not_allocate() {
@@ -322,12 +290,12 @@ fn warmed_live_ui_apply_validate_reflow_and_paint_do_not_allocate() {
     for i in 0..12 {
         run(i);
     }
-    ALLOCATIONS.with(|c| c.set(Some(0)));
+    let _alloc_scope = ferravex_core::telemetry::ThreadAllocScope::begin();
     let guard = StopCounting;
     for i in 0..120 {
         run(i);
     }
-    let count = ALLOCATIONS.with(|c| c.get().unwrap());
+    let count = _alloc_scope.finish();
     drop(guard);
     assert_eq!(count, 0);
 }

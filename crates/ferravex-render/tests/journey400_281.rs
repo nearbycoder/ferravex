@@ -6,50 +6,11 @@ use ferravex_render::{
         text_layout::LineLimit,
     },
 };
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-    fmt,
-};
+use std::{cell::Cell, fmt};
 
-thread_local! {
-    static RECORD: Cell<bool> = const { Cell::new(false) };
-    static CALLS: Cell<usize> = const { Cell::new(0) };
-}
-struct Allocator;
-fn allocated(pointer: *mut u8) {
-    if !pointer.is_null() {
-        let _ = RECORD.try_with(|on| {
-            if on.get() {
-                let _ = CALLS.try_with(|calls| calls.set(calls.get() + 1));
-            }
-        });
-    }
-}
-// SAFETY: Forward exactly the caller's allocation contract to System. Counters
-// are thread-local and do not allocate; ignore destruction-time TLS failures.
-unsafe impl GlobalAlloc for Allocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc(layout) };
-        allocated(pointer);
-        pointer
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc_zeroed(layout) };
-        allocated(pointer);
-        pointer
-    }
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        let pointer = unsafe { System.realloc(pointer, layout, size) };
-        allocated(pointer);
-        pointer
-    }
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(pointer, layout) }
-    }
-}
 #[global_allocator]
-static ALLOCATOR: Allocator = Allocator;
+static ALLOCATOR: ferravex_core::telemetry::LocalAllocCounter =
+    ferravex_core::telemetry::LocalAllocCounter;
 
 const RECT: UiRect = UiRect {
     min: [20.; 2],
@@ -267,13 +228,12 @@ fn warmed_nested_modal_rollback_and_fallback_reuse_storage_with_inspection_on_an
         for frame in 0..6 {
             run(frame);
         }
-        CALLS.with(|calls| calls.set(0));
-        RECORD.with(|on| on.set(true));
+        let _alloc_scope = ferravex_core::telemetry::ThreadAllocScope::begin();
         for frame in 6..506 {
             run(frame);
         }
-        RECORD.with(|on| on.set(false));
-        assert_eq!(CALLS.with(Cell::get), 0);
+        let _alloc_calls = _alloc_scope.finish();
+        assert_eq!(_alloc_calls, 0);
         assert_eq!(ui.reserved_bytes(), reserved);
     }
 }

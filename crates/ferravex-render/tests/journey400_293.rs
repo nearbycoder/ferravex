@@ -531,46 +531,10 @@ fn replacement_epoch_uses_real_reconnection_suppression_and_forgets_selection() 
     adapter.disconnect();
 }
 
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-    hint::black_box,
-};
-thread_local! { static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) }; }
-struct CountingAllocator;
-fn allocated(p: *mut u8) {
-    if !p.is_null() {
-        let _ = ALLOCATIONS.try_with(|c| {
-            if let Some(count) = c.get() {
-                c.set(Some(count + 1));
-            }
-        });
-    }
-}
-// SAFETY: Arguments and results are forwarded unchanged to System. Accounting
-// is thread-local, nonallocating and tolerates TLS teardown.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc(layout) };
-        allocated(p);
-        p
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc_zeroed(layout) };
-        allocated(p);
-        p
-    }
-    unsafe fn realloc(&self, p: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        let p = unsafe { System.realloc(p, layout, size) };
-        allocated(p);
-        p
-    }
-    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(p, layout) };
-    }
-}
+use std::hint::black_box;
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+static ALLOCATOR: ferravex_core::telemetry::LocalAllocCounter =
+    ferravex_core::telemetry::LocalAllocCounter;
 
 #[test]
 fn warmed_maximum_profile_math_selection_submission_reset_and_errors_allocate_zero() {
@@ -588,11 +552,9 @@ fn warmed_maximum_profile_math_selection_submission_reset_and_errors_allocate_ze
     input::host_frame(0., 640, 480, || {});
     struct StopCounting;
     impl Drop for StopCounting {
-        fn drop(&mut self) {
-            ALLOCATIONS.with(|c| c.set(None));
-        }
+        fn drop(&mut self) {}
     }
-    ALLOCATIONS.with(|c| c.set(Some(0)));
+    let _alloc_scope = ferravex_core::telemetry::ThreadAllocScope::begin();
     let guard = StopCounting;
     for _ in 0..16 {
         black_box(Profile::try_new(&axes, &sticks).unwrap());
@@ -608,7 +570,7 @@ fn warmed_maximum_profile_math_selection_submission_reset_and_errors_allocate_ze
         adapter.disconnect();
         input::host_frame(0., 640, 480, || {});
     }
-    let count = ALLOCATIONS.with(|c| c.get().unwrap());
+    let count = _alloc_scope.finish();
     drop(guard);
     assert_eq!(count, 0);
 }

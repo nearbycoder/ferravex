@@ -66,6 +66,106 @@ mod recording {
             unsafe { System.dealloc(p, layout) };
         }
     }
+
+    thread_local! {
+        static LOCAL_ACTIVE: Cell<bool> = const { Cell::new(false) };
+        static LOCAL_CALLS: Cell<usize> = const { Cell::new(0) };
+        static LOCAL_BYTES: Cell<usize> = const { Cell::new(0) };
+    }
+    /// Thread-local allocation counter suitable for `#[global_allocator]` in tests.
+    ///
+    /// Install once per test binary and wrap measured blocks with
+    /// [`count_thread_allocations`] or [`count_thread_allocations_with_bytes`].
+    ///
+    /// ```
+    /// use ferravex_core::telemetry::count_thread_allocations;
+    /// // Without LocalAllocCounter installed as #[global_allocator], counts stay 0.
+    /// let (sum, calls) = count_thread_allocations(|| 2 + 2);
+    /// assert_eq!((sum, calls), (4, 0));
+    /// ```
+    pub struct LocalAllocCounter;
+    fn record_local(ptr: *mut u8, bytes: usize) {
+        if !ptr.is_null() {
+            let _ = LOCAL_ACTIVE.try_with(|active| {
+                if active.get() {
+                    let _ = LOCAL_CALLS.try_with(|c| c.set(c.get() + 1));
+                    let _ = LOCAL_BYTES.try_with(|b| b.set(b.get().saturating_add(bytes)));
+                }
+            });
+        }
+    }
+    // SAFETY: Every operation forwards the identical allocation contract to System;
+    // thread-local cells never allocate and ignore destruction-time TLS errors.
+    unsafe impl GlobalAlloc for LocalAllocCounter {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let p = unsafe { System.alloc(layout) };
+            record_local(p, layout.size());
+            p
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            let p = unsafe { System.alloc_zeroed(layout) };
+            record_local(p, layout.size());
+            p
+        }
+        unsafe fn realloc(&self, p: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            let p = unsafe { System.realloc(p, layout, size) };
+            record_local(p, size);
+            p
+        }
+        unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(p, layout) };
+        }
+    }
+    /// RAII scope that counts heap allocations on the current thread from zero
+    /// and restores prior counter state on drop. Requires [`LocalAllocCounter`].
+    pub struct ThreadAllocScope {
+        prev_active: bool,
+        prev_calls: usize,
+        prev_bytes: usize,
+    }
+    impl ThreadAllocScope {
+        pub fn begin() -> Self {
+            Self {
+                prev_active: LOCAL_ACTIVE.with(|c| c.replace(true)),
+                prev_calls: LOCAL_CALLS.with(|c| c.replace(0)),
+                prev_bytes: LOCAL_BYTES.with(|c| c.replace(0)),
+            }
+        }
+        pub fn calls(&self) -> usize {
+            LOCAL_CALLS.with(Cell::get)
+        }
+        pub fn bytes(&self) -> usize {
+            LOCAL_BYTES.with(Cell::get)
+        }
+        pub fn finish(self) -> usize {
+            let calls = self.calls();
+            drop(self);
+            calls
+        }
+    }
+    impl Drop for ThreadAllocScope {
+        fn drop(&mut self) {
+            LOCAL_ACTIVE.with(|c| c.set(self.prev_active));
+            LOCAL_CALLS.with(|c| c.set(self.prev_calls));
+            LOCAL_BYTES.with(|c| c.set(self.prev_bytes));
+        }
+    }
+    /// Run `f` while counting successful heap allocations on the current thread.
+    /// Restores previous state on unwind. Requires [`LocalAllocCounter`] installed.
+    pub fn count_thread_allocations<R>(f: impl FnOnce() -> R) -> (R, usize) {
+        let (result, calls, _) = count_thread_allocations_with_bytes(f);
+        (result, calls)
+    }
+    /// Run `f` while counting successful heap allocation calls and bytes on the
+    /// current thread. Restores previous state on unwind.
+    pub fn count_thread_allocations_with_bytes<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
+        let scope = ThreadAllocScope::begin();
+        let result = f();
+        let calls = scope.calls();
+        let bytes = scope.bytes();
+        drop(scope);
+        (result, calls, bytes)
+    }
     #[derive(Clone, Debug, Default)]
     pub struct FrameSample {
         pub cpu_us: f64,

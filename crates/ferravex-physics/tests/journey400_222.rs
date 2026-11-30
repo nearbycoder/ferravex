@@ -1,38 +1,6 @@
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
-
-struct CountingAllocator;
-thread_local! {
-    static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
-}
-fn record_allocation() {
-    let _ = ALLOCATIONS.try_with(|count| {
-        if let Some(value) = count.get() {
-            count.set(Some(value + 1));
-        }
-    });
-}
-// SAFETY: The unchanged allocation contract is forwarded to System. Counters
-// are thread-local, do not allocate, and ignore destruction-time TLS failures.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record_allocation();
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record_allocation();
-        unsafe { System.alloc_zeroed(layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        record_allocation();
-        unsafe { System.realloc(ptr, layout, size) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+static ALLOCATOR: ferravex_core::telemetry::LocalAllocCounter =
+    ferravex_core::telemetry::LocalAllocCounter;
 
 macro_rules! replacement_tests {
     ($module:ident, $dim:literal, $box:expr, $rotation:expr, $angular:expr, $angular_norm:expr) => {
@@ -244,11 +212,11 @@ macro_rules! replacement_tests {
                 assert_eq!(w.colliders.len(), MAX_COLLIDERS);
                 assert_eq!(w.bodies[parent].colliders().len(), MAX_CHILDREN);
                 assert_eq!(w.attach_collider(parent, ColliderBuilder::ball(1.)), Err(PhysicsError::ColliderCapacity));
-                super::ALLOCATIONS.with(|count| count.set(Some(0)));
+                let _alloc_scope = ferravex_core::telemetry::ThreadAllocScope::begin();
                 for _ in 0..64 {
                     w.replace_collider_shape(child, $box()).unwrap();
                 }
-                let allocations = super::ALLOCATIONS.with(|count| count.replace(None).unwrap());
+                let allocations = _alloc_scope.finish();
                 assert_eq!(allocations, 0);
                 assert_eq!(w.bodies.len(), 4096);
                 assert_eq!(w.colliders.len(), MAX_COLLIDERS);
@@ -353,14 +321,14 @@ macro_rules! replacement_tests {
                 let (body, child) = w.insert(RigidBodyBuilder::dynamic(), ColliderBuilder::ball(1.));
                 let (_, stale) = w.insert(RigidBodyBuilder::fixed(), ColliderBuilder::ball(1.));
                 w.remove_collider(stale).unwrap();
-                super::ALLOCATIONS.with(|count| count.set(Some(0)));
+                let _alloc_scope = ferravex_core::telemetry::ThreadAllocScope::begin();
                 for _ in 0..64 {
                     assert_eq!(w.replace_collider_shape(child, ColliderBuilder::ball(1e20)), Err(ColliderShapeError::InvalidMass));
                     assert_eq!(w.replace_collider_shape(stale, $box()), Err(ColliderShapeError::InvalidHandle));
                     w.replace_collider_shape(child, $box()).unwrap();
                     w.replace_collider_shape(child, ColliderBuilder::ball(1.)).unwrap();
                 }
-                let allocations = super::ALLOCATIONS.with(|count| count.replace(None).unwrap());
+                let allocations = _alloc_scope.finish();
                 assert_eq!(allocations, 0);
                 assert_eq!(w.bodies[body].colliders(), &[child]);
             }

@@ -8,49 +8,10 @@ use ferravex_render::{
     },
     set_camera, set_default_camera,
 };
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-};
 
-thread_local! {
-    static COUNT_ALLOCATIONS: Cell<bool> = const { Cell::new(false) };
-    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
-}
-struct CountingAllocator;
-fn count_allocation(pointer: *mut u8) {
-    if !pointer.is_null() {
-        let _ = COUNT_ALLOCATIONS.try_with(|enabled| {
-            if enabled.get() {
-                let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
-            }
-        });
-    }
-}
-// SAFETY: Forward the identical allocation contract to System. The counters
-// use allocation-free TLS and tolerate thread-local teardown.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc(layout) };
-        count_allocation(pointer);
-        pointer
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc_zeroed(layout) };
-        count_allocation(pointer);
-        pointer
-    }
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        let pointer = unsafe { System.realloc(pointer, layout, size) };
-        count_allocation(pointer);
-        pointer
-    }
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(pointer, layout) }
-    }
-}
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+static ALLOCATOR: ferravex_core::telemetry::LocalAllocCounter =
+    ferravex_core::telemetry::LocalAllocCounter;
 
 fn source() -> Mesh {
     Mesh3d::cuboid(Vec3::ONE, WHITE).mesh
@@ -223,18 +184,9 @@ fn checked_frames_and_failed_validation_allocate_nothing_after_warmup() {
     for _ in 0..4 {
         draw();
     }
-    struct StopCounting;
-    impl Drop for StopCounting {
-        fn drop(&mut self) {
-            COUNT_ALLOCATIONS.with(|enabled| enabled.set(false));
-        }
-    }
-    ALLOCATIONS.with(|count| count.set(0));
-    COUNT_ALLOCATIONS.with(|enabled| enabled.set(true));
-    let guard = StopCounting;
+    let scope = ferravex_core::telemetry::ThreadAllocScope::begin();
     for _ in 0..128 {
         draw();
     }
-    drop(guard);
-    assert_eq!(ALLOCATIONS.with(Cell::get), 0);
+    assert_eq!(scope.finish(), 0);
 }

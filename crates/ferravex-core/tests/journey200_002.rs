@@ -1,55 +1,9 @@
 use ferravex_core::FrameStats;
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-    hint::black_box,
-};
-
-thread_local! {
-    static TRACK_ALLOCATIONS: Cell<bool> = const { Cell::new(false) };
-    static ALLOCATION_CALLS: Cell<usize> = const { Cell::new(0) };
-}
-
-struct CountingAllocator;
-
-fn allocated(pointer: *mut u8) {
-    if !pointer.is_null() {
-        let _ = TRACK_ALLOCATIONS.try_with(|tracking| {
-            if tracking.get() {
-                let _ = ALLOCATION_CALLS.try_with(|count| count.set(count.get() + 1));
-            }
-        });
-    }
-}
-
-// SAFETY: Each operation forwards the unchanged allocation contract to System.
-// The counters use allocation-free TLS and tolerate thread teardown.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc(layout) };
-        allocated(pointer);
-        pointer
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc_zeroed(layout) };
-        allocated(pointer);
-        pointer
-    }
-
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        let pointer = unsafe { System.realloc(pointer, layout, size) };
-        allocated(pointer);
-        pointer
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(pointer, layout) };
-    }
-}
+use std::hint::black_box;
 
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+static ALLOCATOR: ferravex_core::telemetry::LocalAllocCounter =
+    ferravex_core::telemetry::LocalAllocCounter;
 
 fn assert_empty<const N: usize>(stats: &FrameStats<N>) {
     assert_eq!(stats.sample_count(), 0);
@@ -293,8 +247,7 @@ fn jitter_retains_small_spread_and_subnormal_samples() {
 
 #[test]
 fn construction_recording_queries_and_clear_do_not_allocate() {
-    ALLOCATION_CALLS.with(|count| count.set(0));
-    TRACK_ALLOCATIONS.with(|tracking| tracking.set(true));
+    let _alloc_scope = ferravex_core::telemetry::ThreadAllocScope::begin();
     let mut stats = black_box(FrameStats::<120>::default());
     let mut disabled = black_box(FrameStats::<0>::default());
     for frame in 0..1200 {
@@ -316,6 +269,6 @@ fn construction_recording_queries_and_clear_do_not_allocate() {
     }
     black_box(stats);
     black_box(disabled);
-    TRACK_ALLOCATIONS.with(|tracking| tracking.set(false));
-    assert_eq!(ALLOCATION_CALLS.with(Cell::get), 0);
+    let _alloc_calls = _alloc_scope.finish();
+    assert_eq!(_alloc_calls, 0);
 }

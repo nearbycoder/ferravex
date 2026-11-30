@@ -8,11 +8,7 @@ use ferravex_render::{
     },
     vec2,
 };
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-    hint::black_box,
-};
+use std::hint::black_box;
 
 #[test]
 fn hud_region_help_recipe_with_public_touch_input_and_stable_ids() {
@@ -66,49 +62,13 @@ fn hud_region_help_recipe_with_public_touch_input_and_stable_ids() {
     });
 }
 
-thread_local! {
-    static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
-}
-struct CountingAllocator;
-fn allocated(pointer: *mut u8) {
-    if !pointer.is_null() {
-        let _ = ALLOCATIONS.try_with(|counter| {
-            if let Some(count) = counter.get() {
-                counter.set(Some(count + 1));
-            }
-        });
-    }
-}
-// SAFETY: Arguments are forwarded unchanged to System; the thread-local counter
-// neither allocates nor dereferences the pointers and tolerates thread teardown.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc(layout) };
-        allocated(pointer);
-        pointer
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc_zeroed(layout) };
-        allocated(pointer);
-        pointer
-    }
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        let pointer = unsafe { System.realloc(pointer, layout, size) };
-        allocated(pointer);
-        pointer
-    }
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(pointer, layout) };
-    }
-}
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+static ALLOCATOR: ferravex_core::telemetry::LocalAllocCounter =
+    ferravex_core::telemetry::LocalAllocCounter;
 
 struct StopCounting;
 impl Drop for StopCounting {
-    fn drop(&mut self) {
-        ALLOCATIONS.with(|counter| counter.set(None));
-    }
+    fn drop(&mut self) {}
 }
 
 #[test]
@@ -132,7 +92,7 @@ fn full_capacity_rebuild_navigation_queue_errors_and_reset_reuse_storage() {
     assert_eq!(region.capacity(), SCROLL_ITEM_CAPACITY);
     for _ in 0..16 {
         host_frame(0., 320, 240, || {
-            ALLOCATIONS.with(|counter| counter.set(Some(0)));
+            let _alloc_scope = ferravex_core::telemetry::ThreadAllocScope::begin();
             let guard = StopCounting;
             let mut pure = ScrollState::new(100., extent).unwrap();
             pure.ensure_visible(extent - 44., 44.).unwrap();
@@ -159,7 +119,7 @@ fn full_capacity_rebuild_navigation_queue_errors_and_reset_reuse_storage() {
             region.reset();
             assert_eq!(region.focused(), None);
             assert_eq!(region.scroll().offset(), 0.);
-            let count = ALLOCATIONS.with(|counter| counter.get().unwrap());
+            let count = _alloc_scope.finish();
             drop(guard);
             assert_eq!(count, 0);
         });

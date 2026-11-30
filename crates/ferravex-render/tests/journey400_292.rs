@@ -348,46 +348,10 @@ fn real_page_navigation_keys_have_named_hints_with_exact_buffers_and_unknown_fal
     }
 }
 
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-    hint::black_box,
-};
-thread_local! { static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) }; }
-struct CountingAllocator;
-fn allocated(pointer: *mut u8) {
-    if !pointer.is_null() {
-        let _ = ALLOCATIONS.try_with(|counter| {
-            if let Some(count) = counter.get() {
-                counter.set(Some(count + 1));
-            }
-        });
-    }
-}
-// SAFETY: Original allocator arguments are forwarded to System. Thread-local
-// accounting allocates nothing and tolerates thread teardown.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc(layout) };
-        allocated(p);
-        p
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc_zeroed(layout) };
-        allocated(p);
-        p
-    }
-    unsafe fn realloc(&self, p: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        let p = unsafe { System.realloc(p, layout, size) };
-        allocated(p);
-        p
-    }
-    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(p, layout) };
-    }
-}
+use std::hint::black_box;
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+static ALLOCATOR: ferravex_core::telemetry::LocalAllocCounter =
+    ferravex_core::telemetry::LocalAllocCounter;
 
 #[test]
 fn maximum_bindings_labels_and_capacity_failures_allocate_nothing() {
@@ -434,11 +398,9 @@ fn maximum_bindings_labels_and_capacity_failures_allocate_nothing() {
     let mut buffer = vec![b'?'; expected.len() + 1];
     struct StopCounting;
     impl Drop for StopCounting {
-        fn drop(&mut self) {
-            ALLOCATIONS.with(|counter| counter.set(None));
-        }
+        fn drop(&mut self) {}
     }
-    ALLOCATIONS.with(|counter| counter.set(Some(0)));
+    let _alloc_scope = ferravex_core::telemetry::ThreadAllocScope::begin();
     let guard = StopCounting;
     for _ in 0..4 {
         assert_eq!(
@@ -467,7 +429,7 @@ fn maximum_bindings_labels_and_capacity_failures_allocate_nothing() {
             Err(Error::InvalidLabel { index: 1 })
         );
     }
-    let count = ALLOCATIONS.with(|counter| counter.get().unwrap());
+    let count = _alloc_scope.finish();
     drop(guard);
     assert_eq!(count, 0);
 }

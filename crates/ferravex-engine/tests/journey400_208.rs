@@ -1,70 +1,12 @@
 //! Allocation regression for checked selected mutable pool access.
 use ferravex_engine::pool::{Pool, PoolAccessError};
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-};
-
-thread_local! {
-    static RECORD: Cell<bool> = const { Cell::new(false) };
-    static CALLS: Cell<usize> = const { Cell::new(0) };
-}
-
-struct Allocator;
-
-fn allocated(pointer: *mut u8) {
-    if !pointer.is_null() {
-        let _ = RECORD.try_with(|record| {
-            if record.get() {
-                let _ = CALLS.try_with(|calls| calls.set(calls.get() + 1));
-            }
-        });
-    }
-}
-
-// SAFETY: Each method forwards the original allocator contract to System.
-// The thread-local counters do not allocate and tolerate TLS teardown.
-unsafe impl GlobalAlloc for Allocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc(layout) };
-        allocated(pointer);
-        pointer
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let pointer = unsafe { System.alloc_zeroed(layout) };
-        allocated(pointer);
-        pointer
-    }
-
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        let pointer = unsafe { System.realloc(pointer, layout, size) };
-        allocated(pointer);
-        pointer
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(pointer, layout) }
-    }
-}
 
 #[global_allocator]
-static ALLOCATOR: Allocator = Allocator;
+static ALLOCATOR: ferravex_core::telemetry::LocalAllocCounter =
+    ferravex_core::telemetry::LocalAllocCounter;
 
 fn allocation_count(action: impl FnOnce()) -> usize {
-    struct StopRecording;
-    impl Drop for StopRecording {
-        fn drop(&mut self) {
-            RECORD.set(false);
-        }
-    }
-
-    CALLS.set(0);
-    RECORD.set(true);
-    let recording = StopRecording;
-    action();
-    drop(recording);
-    CALLS.get()
+    ferravex_core::telemetry::count_thread_allocations(action).1
 }
 
 #[test]

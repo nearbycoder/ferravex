@@ -4,7 +4,6 @@ use ferravex_engine::ecs_commands::{
     AppliedEntityCommand, BufferError, EcsCommandBuffer, EcsCommandErrorKind, EnqueueError,
     EntityCommandKind, SpawnToken, TokenError,
 };
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -620,52 +619,11 @@ fn panicking_reset_disables_old_tail_until_explicit_recovery() {
     assert!(commands.take_spawn(&fresh).is_ok());
 }
 
-thread_local! {
-    static RECORD: Cell<bool> = const { Cell::new(false) };
-    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
-}
-struct CountingAllocator;
-fn record_allocation() {
-    let _ = RECORD.try_with(|record| {
-        if record.get() {
-            let _ = ALLOCATIONS.try_with(|count| count.set(count.get().saturating_add(1)));
-        }
-    });
-}
-// SAFETY: Every allocation/deallocation forwards unchanged to System. The
-// instrumentation is allocation-free, thread-local and tolerates TLS teardown.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record_allocation();
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record_allocation();
-        unsafe { System.alloc_zeroed(layout) }
-    }
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        record_allocation();
-        unsafe { System.realloc(pointer, layout, size) }
-    }
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(pointer, layout) }
-    }
-}
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+static ALLOCATOR: ferravex_core::telemetry::LocalAllocCounter =
+    ferravex_core::telemetry::LocalAllocCounter;
 fn allocations_during(run: impl FnOnce()) -> usize {
-    struct Stop;
-    impl Drop for Stop {
-        fn drop(&mut self) {
-            RECORD.with(|record| record.set(false));
-        }
-    }
-    ALLOCATIONS.with(|count| count.set(0));
-    RECORD.with(|record| record.set(true));
-    let stop = Stop;
-    run();
-    drop(stop);
-    ALLOCATIONS.with(Cell::get)
+    ferravex_core::telemetry::count_thread_allocations(run).1
 }
 
 #[test]

@@ -7,11 +7,7 @@ use ferravex_render::{
         text_layout::{LineLimit, WrappedText},
     },
 };
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-    fmt::Write,
-};
+use std::fmt::Write;
 
 const BOUNDS: UiRect = UiRect {
     min: [16.; 2],
@@ -514,44 +510,9 @@ fn arena_command_and_vertex_rejection_roll_back_list_and_outer_card_and_begin_re
     assert_eq!(ui.inspect().unwrap().count(), 0);
 }
 
-thread_local! {
-    static RECORD: Cell<bool> = const { Cell::new(false) };
-    static CALLS: Cell<usize> = const { Cell::new(0) };
-}
-struct Allocator;
-fn allocated(pointer: *mut u8) {
-    if !pointer.is_null() {
-        let _ = RECORD.try_with(|on| {
-            if on.get() {
-                let _ = CALLS.try_with(|n| n.set(n.get() + 1));
-            }
-        });
-    }
-}
-// SAFETY: Forward the exact original allocation contract to System. Thread-local
-// counters allocate nothing and ignore destruction-time TLS failures.
-unsafe impl GlobalAlloc for Allocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc(layout) };
-        allocated(p);
-        p
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc_zeroed(layout) };
-        allocated(p);
-        p
-    }
-    unsafe fn realloc(&self, p: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        let p = unsafe { System.realloc(p, layout, size) };
-        allocated(p);
-        p
-    }
-    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(p, layout) }
-    }
-}
 #[global_allocator]
-static ALLOCATOR: Allocator = Allocator;
+static ALLOCATOR: ferravex_core::telemetry::LocalAllocCounter =
+    ferravex_core::telemetry::LocalAllocCounter;
 
 #[test]
 fn measured_layout_formatted_caller_buffer_atomic_fallback_inspection_and_paint_reuse_storage() {
@@ -609,13 +570,12 @@ fn measured_layout_formatted_caller_buffer_atomic_fallback_inspection_and_paint_
         for index in 0..6 {
             frame(index);
         }
-        CALLS.with(|n| n.set(0));
-        RECORD.with(|on| on.set(true));
+        let _alloc_scope = ferravex_core::telemetry::ThreadAllocScope::begin();
         for index in 0..300 {
             frame(index);
         }
-        RECORD.with(|on| on.set(false));
-        assert_eq!(CALLS.with(Cell::get), 0);
+        let _alloc_calls = _alloc_scope.finish();
+        assert_eq!(_alloc_calls, 0);
         assert_eq!(ui.reserved_bytes(), reserved);
         assert_eq!(formatted.capacity(), 64);
     }

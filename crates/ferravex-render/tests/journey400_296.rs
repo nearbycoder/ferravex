@@ -5,48 +5,9 @@ use ferravex_render::{
     status::*,
     ui::{ButtonStyle, TextStyle, Ui, UiRect, Viewport},
 };
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    cell::Cell,
-};
-thread_local! {
-    static TRACK: Cell<bool> = const { Cell::new(false) };
-    static ALLOCS: Cell<usize> = const { Cell::new(0) };
-}
-struct Allocator;
-fn record(p: *mut u8) {
-    if !p.is_null() {
-        let _ = TRACK.try_with(|t| {
-            if t.get() {
-                let _ = ALLOCS.try_with(|n| n.set(n.get() + 1));
-            }
-        });
-    }
-}
-// SAFETY: forwards each allocation contract unchanged to System. TLS counters
-// do not allocate and ignore destruction-time access errors.
-unsafe impl GlobalAlloc for Allocator {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc(l) };
-        record(p);
-        p
-    }
-    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc_zeroed(l) };
-        record(p);
-        p
-    }
-    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        let p = unsafe { System.realloc(p, l, n) };
-        record(p);
-        p
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        unsafe { System.dealloc(p, l) };
-    }
-}
 #[global_allocator]
-static ALLOCATOR: Allocator = Allocator;
+static ALLOCATOR: ferravex_core::telemetry::LocalAllocCounter =
+    ferravex_core::telemetry::LocalAllocCounter;
 const RECT: UiRect = UiRect {
     min: [10., 10.],
     size: [250., 40.],
@@ -492,8 +453,7 @@ fn warmed_publication_serial_changes_and_browser_copy_allocate_nothing() {
     b.publish(None).unwrap();
     b.publish_browser().unwrap();
     let mut output = [0; MAX_WIRE_BYTES];
-    ALLOCS.with(|n| n.set(0));
-    TRACK.with(|t| t.set(true));
+    let _alloc_scope = ferravex_core::telemetry::ThreadAllocScope::begin();
     for i in 0..200 {
         let label = if i % 2 == 0 { "first" } else { "second" };
         let update = b.publish(Some(facts(&[item(1, label)]))).unwrap();
@@ -503,7 +463,7 @@ fn warmed_publication_serial_changes_and_browser_copy_allocate_nothing() {
         b.publish_browser().unwrap();
         b.write(&mut output).unwrap();
     }
-    TRACK.with(|t| t.set(false));
-    assert_eq!(ALLOCS.with(Cell::get), 0);
+    let _alloc_calls = _alloc_scope.finish();
+    assert_eq!(_alloc_calls, 0);
     clear_browser(123).unwrap();
 }

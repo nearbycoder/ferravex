@@ -1,38 +1,6 @@
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
-
-struct CountingAllocator;
-thread_local! {
-    static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
-}
-fn record_allocation() {
-    let _ = ALLOCATIONS.try_with(|count| {
-        if let Some(value) = count.get() {
-            count.set(Some(value + 1));
-        }
-    });
-}
-// SAFETY: Forward System's allocation contract unchanged. TLS counters do not
-// allocate and tolerate TLS destruction; parallel test threads are independent.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record_allocation();
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record_allocation();
-        unsafe { System.alloc_zeroed(layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        record_allocation();
-        unsafe { System.realloc(ptr, layout, size) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
 #[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+static ALLOCATOR: ferravex_core::telemetry::LocalAllocCounter =
+    ferravex_core::telemetry::LocalAllocCounter;
 
 macro_rules! authoring_tests {
     ($module:ident, $dim:literal, $angular:expr, $rotation:expr, $quat:expr) => {
@@ -617,7 +585,7 @@ macro_rules! authoring_tests {
                 let step = format!("{:?}", world.last_step);
                 let stale = world.insert_body(RigidBodyBuilder::fixed()).unwrap();
                 world.remove_body(stale);
-                super::ALLOCATIONS.with(|count| count.set(Some(0)));
+                let _alloc_scope = ferravex_core::telemetry::ThreadAllocScope::begin();
                 for _ in 0..256 {
                     std::hint::black_box(
                         world
@@ -651,7 +619,7 @@ macro_rules! authoring_tests {
                         Err(PhysicsError::InvalidHandle)
                     );
                 }
-                let count = super::ALLOCATIONS.with(|count| count.replace(None).unwrap());
+                let count = _alloc_scope.finish();
                 assert_eq!(count, 0);
                 assert_eq!(format!("{:?}", world.bodies[b]), before);
                 assert_eq!(world.contact_events(), events);
