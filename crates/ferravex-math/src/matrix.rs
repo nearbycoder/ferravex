@@ -217,6 +217,7 @@ impl Mat4 {
             finite_f32(projected[2] / projected[3])?,
         ))
     }
+    #[inline]
     pub fn mul_vec4(self, v: Vec4) -> Vec4 {
         self.x_axis * v.x + self.y_axis * v.y + self.z_axis * v.z + self.w_axis * v.w
     }
@@ -916,6 +917,7 @@ impl IndexMut<usize> for Mat4 {
 }
 impl Mul<Vec4> for Mat4 {
     type Output = Vec4;
+    #[inline]
     fn mul(self, rhs: Vec4) -> Vec4 {
         self.mul_vec4(rhs)
     }

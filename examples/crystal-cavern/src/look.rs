@@ -68,15 +68,19 @@ pub(super) struct Glow {
 
 impl Glow {
     pub fn new() -> Self {
-        let mut vertices = Vec::with_capacity(1 + SEGMENTS * 2);
-        vertices.push(Vertex::new2(Vec3::ZERO, Vec2::ZERO, WHITE));
-        for &(r, _) in &RINGS[1..] {
+        let mut vertices = Vec::with_capacity(1 + SEGMENTS * (RINGS.len() - 1));
+        vertices.push(Vertex::new2(
+            Vec3::ZERO,
+            Vec2::ZERO,
+            WHITE.with_alpha(RINGS[0].1),
+        ));
+        for &(r, alpha) in &RINGS[1..] {
             for s in 0..SEGMENTS {
                 let a = s as f32 * std::f32::consts::TAU / SEGMENTS as f32;
                 vertices.push(Vertex::new2(
                     vec3(a.cos() * r, a.sin() * r, 0.),
                     Vec2::ZERO,
-                    WHITE,
+                    WHITE.with_alpha(alpha),
                 ));
             }
         }
@@ -100,10 +104,10 @@ impl Glow {
 
     fn tint(&mut self, color: Color, intensity: f32) {
         let k = intensity.clamp(0., 1.);
-        for (i, v) in self.disc.vertices.iter_mut().enumerate() {
-            let ring = if i == 0 { 0 } else { 1 + (i - 1) / SEGMENTS };
-            let alpha = RINGS[ring].1;
-            v.color = Color::new(color.r * k, color.g * k, color.b * k, alpha).to_rgba();
+        let [r, g, b, _] = Color::new(color.r * k, color.g * k, color.b * k, 1.).to_rgba();
+        for v in &mut self.disc.vertices {
+            // The radial falloff is fixed when the disc is built.
+            v.color = [r, g, b, v.color[3]];
         }
     }
 
@@ -242,5 +246,11 @@ mod tests {
             capacity,
             "tinting reuses the mesh"
         );
+        for (i, v) in glow.disc.vertices.iter().enumerate() {
+            let ring = if i == 0 { 0 } else { 1 + (i - 1) / SEGMENTS };
+            let expected =
+                Color::new(AMBER.r * 0.5, AMBER.g * 0.5, AMBER.b * 0.5, RINGS[ring].1).to_rgba();
+            assert_eq!(v.color, expected);
+        }
     }
 }

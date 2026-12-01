@@ -703,6 +703,20 @@ impl Mixer {
     }
     /// Bounded work, no allocations. Finished voices release their Sound Arc.
     pub fn render(&mut self, out: &mut [[f32; 2]]) {
+        // A settled, nonnegative master preserves positive-zero silence.
+        // Keep the regular pass for a negative-zero gain to preserve PCM bits.
+        if !self.master.fading()
+            && self.master.target.is_sign_positive()
+            && self.voices.iter().all(|slot| slot.voice.is_none())
+        {
+            out.fill([0.; 2]);
+        } else {
+            self.mix_block(out);
+        }
+        self.advance_gains(out.len() as u64);
+        self.stats.rendered_frames = self.stats.rendered_frames.saturating_add(out.len() as u64);
+    }
+    fn mix_block(&mut self, out: &mut [[f32; 2]]) {
         out.fill([0.; 2]);
         let right = self.right.map(f64::from);
         let right_len = right.iter().map(|v| v * v).sum::<f64>().sqrt();
@@ -844,8 +858,6 @@ impl Mixer {
                 };
             }
         }
-        self.advance_gains(out.len() as u64);
-        self.stats.rendered_frames = self.stats.rendered_frames.saturating_add(out.len() as u64);
     }
     /// Advance inaudible/suspended hosts in bounded O(voices), without generating PCM.
     /// Gain fades advance by the same output time, including when no voices exist.
@@ -1392,6 +1404,27 @@ mod tests {
         assert_eq!(m.sample_rate(), 8000);
         m.skip(4000);
         assert_eq!(m.master_gain(), 0.5);
+    }
+    #[test]
+    fn silent_blocks_clear_output_and_keep_sample_timed_gains() {
+        let mut mixer = Mixer::new(8000, 1).unwrap();
+        let mut output = [[f32::NAN; 2]; 2];
+        assert!(mixer.fade_bus_gain(Bus::Music, 0., 0.0005));
+        mixer.render(&mut output);
+        assert_eq!(output.map(|f| f.map(f32::to_bits)), [[0; 2]; 2]);
+        assert_eq!(mixer.bus_gain(Bus::Music), 0.5);
+
+        assert!(mixer.fade_master_gain(-0., 0.00025));
+        mixer.render(&mut output);
+        let negative_zero = (-0.0f32).to_bits();
+        assert_eq!(
+            output.map(|f| f.map(f32::to_bits)),
+            [[0; 2], [negative_zero; 2]]
+        );
+        mixer.render(&mut output);
+        assert_eq!(output.map(|f| f.map(f32::to_bits)), [[negative_zero; 2]; 2]);
+        assert_eq!(mixer.stats().rendered_frames, 6);
+        assert_eq!(mixer.bus_gain(Bus::Music), 0.);
     }
     #[test]
     fn empty_and_suspended_mixing_and_skip_advance_the_same_fade_time() {

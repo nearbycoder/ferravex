@@ -145,7 +145,7 @@ def changed_path_groups(paths):
         elif path.parts[0] == "templates":
             groups, reason = ("python",), "scaffolder and developer-tool regressions"
         elif path.parts[:1] == ("scripts",) and len(path.parts) == 2:
-            if path.name in SITE_TESTS or path.name in {"build-site.py", "site_search.py", "serve-site.py"}:
+            if path.name in SITE_TESTS or path.name in {"build-site.py", "build-rustdoc.py", "build_cache.py", "site_search.py", "serve-site.py"}:
                 groups, reason = ("python", "site"), "site tooling and generated site checks"
             elif (path.name.startswith("test_") and path.suffix == ".py") or path.name in {
                 "ferravex.py", "doctor.py", "new-game.py", "serve-web.py",
@@ -312,9 +312,10 @@ def build_plan(root=ROOT, *, mode="fast", groups=(), jobs=2, frames=180, changed
         needs=("cargo", "linux-display"), requires=("rust.owned",), full_only=True,
         evidence="ignored Linux GPU pixel/readback/recovery tests; no audio/device test")
 
-    add("site.docs", "site", cargo("doc", "--workspace", "--no-deps", "--all-features"),
-        needs=("cargo",), requires=("rust.owned",), full_only=True, evidence="rustdoc build")
-    add("site.build", "site", python("scripts/build-site.py", "--skip-build"),
+    add("site.docs", "site", python("scripts/build-rustdoc.py", "--no-cache"),
+        sources=("scripts/build-rustdoc.py",), needs=("cargo", "python3"),
+        requires=("rust.owned",), full_only=True, evidence="rustdoc build")
+    add("site.build", "site", python("scripts/build-site.py", "--skip-build", "--no-cache", "--jobs", str(jobs)),
         sources=("scripts/build-site.py",), needs=("cargo", "python3"),
         requires=("wasm.build", "site.docs"), full_only=True, evidence="generated documentation site")
     for name in sorted(SITE_TESTS):
@@ -350,6 +351,7 @@ def child_environment(jobs=2):
     # Builders and actual-Wasm tests share the repository's fixed target paths.
     # Inheriting a cross target would also make a 'native' result misleading.
     env.pop("CARGO_BUILD_TARGET", None)
+    env.pop("FERRAVEX_BUILD_JOBS", None)
     return env
 
 

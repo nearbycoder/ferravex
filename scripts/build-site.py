@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Build Ferravex guides, API docs, and all playable examples using only stdlib."""
-import argparse, gzip, hashlib, html, json, re, shutil, subprocess
+import argparse, gzip, hashlib, html, json, os, re, shutil, subprocess, sys, tempfile, zlib
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from urllib.parse import quote, urlsplit
+from build_cache import build_lock, fingerprint, load_record, save_record
+from build_output import publish
 from site_search import build_index, browser_search_module
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -75,8 +79,16 @@ DOCS = [
  ('journey-200','Journey200 implementation ledger','Project history','docs/JOURNEY_200.md'),
  ('journey-400','Journey400 roadmap and deferred work','Project history','docs/JOURNEY_400.md'),
 ]
+# These registries define module-level navigation and page data. Keep the
+# bytes we parsed so edits made during a Cargo build cannot stamp stale pages.
+LOADED_REGISTRIES={}
+def read_registry(path):
+ raw=path.read_bytes()
+ LOADED_REGISTRIES[path]=raw
+ return json.loads(raw)
+
 # Each collection game has a readable rules guide alongside its playable route.
-TWENTY = json.loads((ROOT/'docs/games20/plan.json').read_text())
+TWENTY = read_registry(ROOT/'docs/games20/plan.json')
 DOCS.append(('games-20','The Twenty: twenty complete games','Examples','docs/GAMES_20.md'))
 DOCS.extend((g['id'],g['title'],'Examples',f"examples/{g['id']}/README.md") for g in TWENTY)
 # Reader-facing order and one-line purpose for each documentation group.
@@ -97,7 +109,7 @@ SOURCE_LINKS = {str((ROOT / source).resolve()):f'/docs/{slug}/' for slug,_,_,sou
 SOURCE_LINKS[str((ROOT/'README.md').resolve())]='/docs/getting-started/'
 # Guides link the catalog for GitHub readers; on the site that means the playable gallery.
 SOURCE_LINKS[str((ROOT/'examples/catalog.json').resolve())]='/examples/'
-GAMES = [dict(g,play='/play/'+g['host']+'/') for g in json.loads((ROOT/'examples/catalog.json').read_text())]
+GAMES = [dict(g,play='/play/'+g['host']+'/') for g in read_registry(ROOT/'examples/catalog.json')]
 GAME_GUIDES = {'picnic-panic': ('Cross pranks off the to-do list without getting scruffed: steal the pie into your den, swap the prize marrow for a pinecone, walk off with the sheet music, sled a blanket down the hill, ring the bell, plant the whoopee cushion and launch the melon off the seesaw. Hide in bushes, sneak past vision cones and chitter to lure picnickers away. Finish the list for a secret finale.', 'picnic-panic', 'Pranks, controls and the park'),
  'glowtide': ('Steer a lantern spirit through the glowing horde. Weapons fire automatically; collect motes, choose upgrades and evolve a level-seven weapon with its paired passive at a chest. Survive the tide and defeat the final boss. Choose Quick Tide for a five-minute run.', 'glowtide', 'Builds, controls and the tide'),
  'owned-lab': ('Clear the four training drills, then run the 30-second qualifier: chain hits for a multiplier, land headshots and chase an S grade while Sgt. Gravel critiques your aim. Ring the bell to go again. Peer sessions keep running while local menus are open.',
@@ -168,7 +180,7 @@ TAGLINES={'picnic-panic':'A raccoon, a picnic and a very long to-do list.',
  'physics-3d':'Bowl a heavy ball into thirty crates.',
  'mini-golf-2d':'Twelve holes, seen from above.',
  'mini-golf-3d':'The same twelve holes, now in 3D.'}
-FEATURES=json.loads((ROOT/'website/features.json').read_text())
+FEATURES=read_registry(ROOT/'website/features.json')
 SEARCH=[]
 # Gameplay media committed by scripts/capture-media.mjs; the site only copies it.
 MEDIA=ROOT/'docs/media'
@@ -493,7 +505,7 @@ def self_test():
     return next(ast.literal_eval(node.value) for node in nodes if isinstance(node,ast.Assign) and any(isinstance(target,ast.Name) and target.id==name for target in node.targets))
    owned=ast.parse((ROOT/'scripts/build-owned.py').read_text())
    site=ast.parse(Path(__file__).read_text())
-   main_node=next(node for node in site.body if isinstance(node,ast.FunctionDef) and node.name=='main')
+   main_node=next(node for node in site.body if isinstance(node,ast.FunctionDef) and node.name=='build')
    self.assertLessEqual(set(assigned(owned.body,'SHARED_ASSETS')),assigned(main_node.body,'allowed'))
 
   def test_missing_sources_reported_together(self):
@@ -582,18 +594,29 @@ def self_test():
 
 def main():
  parser=argparse.ArgumentParser(description=__doc__);mode=parser.add_mutually_exclusive_group()
- mode.add_argument('--skip-build',action='store_true',help='reuse staged web/Rustdoc inputs; replaces dist/site')
+ mode.add_argument('--skip-build',action='store_true',help='package the existing staged web and Rustdoc inputs')
+ parser.add_argument('--jobs', type=int, help='maximum Python workers for search and precompression')
+ parser.add_argument('--no-cache', action='store_true', help='regenerate the site without reading build caches')
  mode.add_argument('--check-sources',action='store_true',help='validate guide registrations without building or writing output')
  mode.add_argument('--self-test',action='store_true',help='run source-only navigation regressions without staged artifacts')
  args=parser.parse_args()
+ if args.jobs is not None and args.jobs < 1:parser.error('--jobs must be positive')
  if args.self_test:self_test();return
  try:validate_docs()
  except ValueError as error:raise SystemExit(str(error)) from error
  if args.check_sources:print(f'Validated {len(DOCS)} guide registrations');return
- subprocess.run(['python3','scripts/audit-owned.py'],cwd=ROOT,check=True)
- if not args.skip_build:
-  shutil.rmtree(ROOT/'target/doc',ignore_errors=True)
-  for command in [['python3','scripts/build-web.py','release'],['cargo','doc','--workspace','--no-deps','--all-features','--offline','--locked']]:subprocess.run(command,cwd=ROOT,check=True)
+ with build_lock(ROOT/'target/site-cache/site.lock'):
+  build(args)
+
+def build(args):
+ global OUT
+ if args.skip_build:
+  subprocess.run([sys.executable,'-B','scripts/audit-owned.py'],cwd=ROOT,check=True)
+ else:
+  subprocess.run([sys.executable,'-B','scripts/build-web.py','release'],cwd=ROOT,check=True)
+  command=[sys.executable,'-B','scripts/build-rustdoc.py']
+  if args.no_cache:command.append('--no-cache')
+  subprocess.run(command,cwd=ROOT,check=True)
  required=[ROOT/'dist/web'/g['host']/(g['id'].replace('-','_')+'.wasm') for g in GAMES]+[ROOT/'target/doc/ferravex/index.html']
  missing=[str(p.relative_to(ROOT)) for p in required if not p.is_file()]
  if missing:raise SystemExit('Build inputs missing: '+', '.join(missing))
@@ -612,10 +635,59 @@ def main():
   allowed.update(game['host']+'/'+p.relative_to(host).as_posix() for p in host.rglob('*') if p.is_file())
  stale.extend('play/'+str(p.relative_to(ROOT/'dist/web')) for p in (ROOT/'dist/web').rglob('*') if p.is_file() and str(p.relative_to(ROOT/'dist/web')) not in allowed)
  if stale:raise SystemExit('Stale build inputs; run a full site build: '+', '.join(stale))
- shutil.rmtree(OUT,ignore_errors=True)
- OUT.mkdir(parents=True,exist_ok=True)
- shutil.copytree(ROOT/'dist/web',OUT/'play',dirs_exist_ok=True)
- shutil.copytree(ROOT/'target/doc',OUT/'api',dirs_exist_ok=True)
+ destination=OUT
+ cache=ROOT/'target/site-cache'
+ record=cache/'site.json'
+ previous=load_record(record) if not args.no_cache else {}
+ inputs=assembly_inputs()
+ verified=(destination.is_dir() and previous.get('output') and
+           fingerprint([('site',destination)]) == previous['output'])
+ if inputs and previous.get('inputs') == inputs and verified:
+  print(f'Site already current in {destination.relative_to(ROOT)}')
+  return
+ # Sidecars from an intact prior publication are reusable for identical bytes.
+ # Recompress after a Python, zlib or packager change.
+ compressor=[sys.version,zlib.ZLIB_RUNTIME_VERSION,hashlib.sha256(Path(__file__).read_bytes()).hexdigest()]
+ reusable=json.loads((destination/'asset-manifest.json').read_bytes()) if verified and previous.get('compressor')==compressor else {}
+ destination.parent.mkdir(parents=True,exist_ok=True)
+ with tempfile.TemporaryDirectory(prefix='.site-build-',dir=destination.parent) as temporary:
+  OUT=Path(temporary)/'staged'
+  try:
+   OUT.mkdir()
+   assemble(args,cache,destination,reusable)
+   if inputs != assembly_inputs():
+    raise SystemExit('Site inputs changed during packaging; retry with stable inputs')
+   output=fingerprint([('site',OUT)])
+   publish(OUT,destination,Path(temporary+'-previous'))
+   save_record(record,{'inputs':inputs,'output':output,'compressor':compressor})
+  finally:
+   OUT=destination
+ print(f'Built {len(DOCS)} guides, {len(GAMES)} playable examples, Rust API docs and search in {destination.relative_to(ROOT)}')
+
+def assembly_inputs():
+ # --skip-build accepts independently staged inputs; hash their actual contents,
+ # including removed/extra files. Byte verification also repairs edited outputs.
+ if any(path.read_bytes()!=raw for path,raw in LOADED_REGISTRIES.items()):
+  raise SystemExit('Site registries changed during build; retry with stable inputs')
+ sources={'dist/web','target/doc','docs/media','docs/screenshots','docs/games20/plan.json',
+          'website','examples/catalog.json','scripts/build-site.py','scripts/build_cache.py',
+          'scripts/build_output.py','scripts/site_search.py'}
+ sources.update(source for _,_,_,source in DOCS)
+ sources.update(game['source'] for game in GAMES)
+ content=fingerprint([(name,ROOT/name) for name in sources])
+ if content is None:return None
+ return [content,sys.version,zlib.ZLIB_RUNTIME_VERSION]
+
+def copy_api(source,destination):
+ if not str(source).endswith('.html'):
+  return shutil.copy2(source,destination)
+ content=Path(source).read_text()
+ content=content.replace('</head>','<link rel="stylesheet" href="/search.css"><script type="module" src="/site-search.js"></script></head>',1)
+ Path(destination).write_text(content.replace('<body','<body data-ferravex-api',1))
+
+def assemble(args,cache,previous,manifest):
+ shutil.copytree(ROOT/'dist/web',OUT/'play')
+ shutil.copytree(ROOT/'target/doc',OUT/'api',copy_function=copy_api)
  assets=OUT/'assets';assets.mkdir(exist_ok=True)
  for folder in [ROOT/'docs/screenshots']:
   for path in folder.glob('*.png'):shutil.copy2(path,assets/path.name)
@@ -623,29 +695,36 @@ def main():
   if not (assets/game['image']).is_file():raise SystemExit('Missing screenshot: '+game['image'])
  # Committed gameplay loops, posters and stills (see scripts/capture-media.mjs); copied, never generated.
  if MEDIA.is_dir():shutil.copytree(MEDIA,OUT/'media',dirs_exist_ok=True)
- for name in ['site.css','site.js','site-search.js','search-index.mjs','search.css','favicon.ico','favicon-16.png','favicon-32.png','apple-touch-icon.png']:shutil.copy2(ROOT/'website/static'/name,OUT/name)
+ for name in ['site.css','site.js','site-search.js','search-dialog.js','search-index.mjs','search.css','favicon.ico','favicon-16.png','favicon-32.png','apple-touch-icon.png']:shutil.copy2(ROOT/'website/static'/name,OUT/name)
  write(OUT/'search-index.mjs',browser_search_module())
 
  shutil.copytree(ROOT/'website/static/vendor',OUT/'vendor')
- # Qikbar is available on generated Rustdoc pages as well as the branded guides.
- for page in (OUT/'api').rglob('*.html'):
-  content=page.read_text()
-  content=content.replace('</head>','<link rel="stylesheet" href="/search.css"><script type="module" src="/site-search.js"></script></head>',1)
-  content=content.replace('<body', '<body data-ferravex-api',1)
-  page.write_text(content)
  home();features();pages()
- corpus=build_index(OUT,DOCS,GAMES,ROOT)
+ corpus=build_index(OUT,DOCS,GAMES,ROOT,jobs=args.jobs,cache_dir=None if args.no_cache else cache/'search')
  write(OUT/'search.json',json.dumps(corpus,separators=(',',':')))
  print(f'Indexed {len(corpus)} pages, guide sections and API symbols')
  write(OUT/'404.html',layout('Page not found',not_found()))
  urls=['/','/features/','/docs/','/examples/']+[f'/docs/{slug}/' for slug,*_ in DOCS]+[f'/examples/{g["id"]}/' for g in GAMES]
  write(OUT/'sitemap.xml','<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'+''.join(f'<url><loc>{BASE}{u}</loc></url>' for u in urls)+'</urlset>')
  write(OUT/'robots.txt',f'User-agent: *\nAllow: /\nSitemap: {BASE}/sitemap.xml\n')
- manifest={}
- for path in list(OUT.rglob('*')):
-  if not path.is_file() or path.suffix=='.gz':continue
-  raw=path.read_bytes();manifest[str(path.relative_to(OUT))]=hashlib.sha256(raw).hexdigest()
-  if path.suffix in ('.html','.css','.js','.json','.wasm','.svg','.xml','.txt') and len(raw)>512:path.with_name(path.name+'.gz').write_bytes(gzip.compress(raw,mtime=0))
+ # Enumerate before writing sidecars, and sort manifest keys independently of
+ # directory order and worker completion.
+ files=sorted(path for path in OUT.rglob('*') if path.is_file() and path.suffix!='.gz')
+ workers=args.jobs or min(8,os.cpu_count() or 1)
+ with ThreadPoolExecutor(max_workers=workers) as pool:
+  manifest=dict(pool.map(partial(precompress,previous=previous,manifest=manifest),files))
  write(OUT/'asset-manifest.json',json.dumps(manifest,separators=(',',':')))
- print(f'Built {len(DOCS)} guides, {len(GAMES)} playable examples, Rust API docs and search in {OUT.relative_to(ROOT)}')
+
+def precompress(path,*,previous,manifest):
+ raw=path.read_bytes()
+ relative=path.relative_to(OUT).as_posix()
+ digest=hashlib.sha256(raw).hexdigest()
+ if path.suffix in ('.html','.css','.js','.json','.wasm','.svg','.xml','.txt') and len(raw)>512:
+  sidecar=path.with_name(path.name+'.gz')
+  if manifest.get(relative)==digest:
+   shutil.copyfile(previous/(relative+'.gz'),sidecar)
+  else:
+   sidecar.write_bytes(gzip.compress(raw,mtime=0))
+ return relative,digest
+
 if __name__=='__main__':main()

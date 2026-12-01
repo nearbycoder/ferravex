@@ -504,10 +504,7 @@ impl State {
             self.vertices.reserve(lower);
         }
         let start = self.vertices.len() as u32;
-        let apply_look = self
-            .world_colors
-            .then(|| self.look_override.unwrap_or(self.look))
-            .filter(|&look| look != ferravex_graphics::Look::Authored);
+        let apply_look = self.world_look();
         if let Some(lighting) = self.lighting {
             let normal_matrix = model
                 .try_inverse()
@@ -630,6 +627,7 @@ impl State {
     fn world_look(&self) -> Option<Look> {
         self.world_colors
             .then(|| self.look_override.unwrap_or(self.look))
+            .filter(|&look| look != Look::Authored)
     }
     /// [`State::push_flat`] for screen-plane points with a +Z normal. Kept out of
     /// line: every 2D primitive shares one copy of the vertex loop.

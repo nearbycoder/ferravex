@@ -6,11 +6,17 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+class SiteServer(ThreadingHTTPServer):
+    request_queue_size = max(128, ThreadingHTTPServer.request_queue_size)
+
 class Handler(SimpleHTTPRequestHandler):
     protocol_version='HTTP/1.1'
     extensions_map={**SimpleHTTPRequestHandler.extensions_map,'.wasm':'application/wasm','.js':'text/javascript','.css':'text/css'}
-    def setup(self):
-        super().setup();self.connection.settimeout(30)
+    # handle_one_request flushes after each response. Small bodies and their
+    # headers can share a write without waiting for the client's delayed ACK.
+    wbufsize = 16 * 1024
+    disable_nagle_algorithm = True
+    timeout = 30
     def list_directory(self,path):
         self.send_error(404);return None
     def send_head(self):
@@ -36,7 +42,8 @@ class Handler(SimpleHTTPRequestHandler):
             if a:start=int(a);end=min(int(b),end) if b else end
             else:start=max(0,stat.st_size-int(b))
             if start>end or start>=stat.st_size:stream.close();self.range_error(stat.st_size);return None
-            partial=True;stream.seek(start);self.remaining=end-start+1
+            partial=True;stream.seek(start)
+        self.remaining=end-start+1
         self.send_response(206 if partial else 200)
         self.send_header('Content-Type',self.guess_type(str(original)))
         self.send_header('Content-Length',str(end-start+1));self.send_header('ETag',etag)
@@ -57,16 +64,23 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_response(416);self.send_header('Content-Range',f'bytes */{size}');self.send_header('Content-Length','0');self.end_headers()
     def copyfile(self,source,outputfile):
         if self.remaining is None:return shutil.copyfileobj(source,outputfile)
-        while self.remaining:
-            chunk=source.read(min(self.remaining,64*1024))
-            if not chunk:break
-            outputfile.write(chunk);self.remaining-=len(chunk)
+        if self.remaining >= 64 * 1024:
+            # sendfile writes directly to the socket. Send the buffered headers
+            # first and cap the transfer at the advertised Content-Length.
+            outputfile.flush()
+            sent = self.connection.sendfile(source, offset=source.tell(), count=self.remaining)
+        else:
+            chunk = source.read(self.remaining)
+            sent = outputfile.write(chunk)
+        if sent != self.remaining:
+            # A file truncated during a transfer leaves this response incomplete.
+            self.close_connection = True
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--port',type=int,default=int(os.environ.get('PORT','8080')));parser.add_argument('--bind',default='0.0.0.0');parser.add_argument('--directory',type=Path,default=Path(__file__).resolve().parent.parent/'dist/site');args=parser.parse_args()
     if not 1<=args.port<=65535:parser.error('port must be in 1..65535')
     if not (args.directory/'index.html').is_file():parser.error('build dist/site with scripts/build-site.py first')
-    server=ThreadingHTTPServer((args.bind,args.port),functools.partial(Handler,directory=str(args.directory.resolve())))
+    server=SiteServer((args.bind,args.port),functools.partial(Handler,directory=str(args.directory.resolve())))
     print(f'Ferravex docs listening on {args.bind}:{args.port}',flush=True)
     try:server.serve_forever()
     except KeyboardInterrupt:pass

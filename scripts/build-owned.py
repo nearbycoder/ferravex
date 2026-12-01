@@ -23,6 +23,8 @@ import subprocess
 import sys
 import tempfile
 
+from build_output import cargo_jobs, publish
+
 ROOT = Path(__file__).resolve().parent.parent
 TARGET = "wasm32-unknown-unknown"
 PROFILES = ("release", "small", "dev")
@@ -280,33 +282,12 @@ def _stage_hosts(root, staged, games):
         (staged / output).write_bytes(("\n".join(parts) + "\n").encode("utf-8"))
 
 
-def _publish(staged, output, backup):
-    if output.is_symlink() or (output.exists() and not output.is_dir()):
-        raise ValueError(f"expected an output directory (no symlinks): {output}")
-    had_output = output.exists()
-    if had_output:
-        if backup.exists() or backup.is_symlink():
-            raise ValueError(f"output backup already exists: {backup}")
-        output.rename(backup)
-    try:
-        staged.rename(output)
-    except OSError as error:
-        if had_output:
-            try:
-                backup.rename(output)
-            except OSError as rollback:
-                raise OSError(f"publication failed; previous output retained at {backup}: {rollback}") from error
-        raise
-    if had_output:
-        shutil.rmtree(backup)
-
-
 def build(profile: str = "release", *, root: Path = ROOT) -> dict:
     """Build isolated runtime/authoring groups, then replace root/dist/web.
 
     Returns the existing per-module size report. ``build("small", root=fixture)``
     uses that checkout only. Cargo is explicitly pinned to root/target, offline,
-    locked and two jobs. Pre-publication failures preserve the staged web tree;
+    locked and uses Cargo's configured jobs or FERRAVEX_BUILD_JOBS. Pre-publication failures preserve the staged web tree;
     a failed replacement rolls back, or reports its retained backup for recovery.
     """
     if profile not in PROFILES:
@@ -331,7 +312,7 @@ def build(profile: str = "release", *, root: Path = ROOT) -> dict:
                 continue
             variant = "authoring" if editing else "runtime"
             command = [
-                "cargo", "build", "--offline", "--locked", "--lib", "--jobs", "2",
+                "cargo", "build", "--offline", "--locked", "--lib", *cargo_jobs(),
                 "--target", TARGET, "--target-dir", str(root / "target"),
                 "--profile", profile,
             ]
@@ -371,7 +352,7 @@ def build(profile: str = "release", *, root: Path = ROOT) -> dict:
             }
         # Keep a recovery backup outside TemporaryDirectory's cleanup in case
         # both publication and rollback fail (for example, a filesystem error).
-        _publish(staged, output, Path(temporary + "-previous"))
+        publish(staged, output, Path(temporary + "-previous"))
     return report
 
 

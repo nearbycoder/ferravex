@@ -1,4 +1,5 @@
 .git
+.claude
 .vercel
 .railway
 .env

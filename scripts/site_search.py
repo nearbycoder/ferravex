@@ -7,13 +7,19 @@ not drown out actual engine documentation. All destinations are local URLs.
 ``search-index.mjs`` next to the existing self-hosted Qikbar vendor directory.
 The JSON row fields and the browser's prepareIndex/searchIndex API are unchanged.
 """
+from concurrent.futures import ProcessPoolExecutor
+import hashlib
 from html.parser import HTMLParser
-import re
+import json
+import os
+from pathlib import Path
+import sys
 from urllib.parse import quote
+from build_cache import load_record, save_record
 
 
 def compact(text):
-    return re.sub(r'\s+', ' ', text).strip()
+    return ' '.join(text.split())
 
 
 class ContentParser(HTMLParser):
@@ -143,14 +149,67 @@ def entry(title, url, section, text='', subtitle='', icon='file-text'):
                 subtitle=compact(subtitle), icon=icon, text=compact(text))
 
 
-def build_index(root, docs, games, repository):
+def _api_page(relative, source):
+    parser = ContentParser(api=True)
+    parser.feed(source.decode("utf-8"))
+    if not parser.title or not parser.has_main:
+        return []
+    # Re-export mirrors have no defining source in this crate. Keep the
+    # facade's real modules (input/audio/assets/camera), rather than dropping
+    # all nested APIs. Private-module redirect stubs have no main content.
+    if len(relative.parts) > 2 and relative.parts[0] in ('ferravex', 'ferravex_engine') and parser.definition_crate != relative.parts[0]:
+        return []
+    title = compact(''.join(parser.title)).removesuffix(' - Rust')
+    name, _, context = title.partition(' in ')
+    url = '/api/' + quote(relative.as_posix(), safe='/._-')
+    if relative.name == 'index.html':
+        url = url.removesuffix('index.html')
+    kind = relative.name.split('.')[0] if relative.name != 'index.html' else 'module'
+    qualified = '::'.join(relative.parts[:-1])
+    if kind != 'module':
+        qualified += '::' + name
+    documentation = ' '.join(parser.docblocks) or parser.description
+    if documentation.startswith('API documentation for the Rust '):
+        documentation = ''
+    text = f'{documentation} {"".join(parser.intro)} {qualified}'
+    # Prefer prose over signatures; metadata still covers undocumented pages.
+    rows = [entry(name, url, 'API reference', text, f'{context or name} · {kind}', 'code')]
+    for method in parser.methods:
+        method_name = method['anchor'].split('.', 1)[1]
+        text = ' '.join(method['docblocks']) + ' ' + ''.join(method['signature'])
+        rows.append(entry(f'{name}::{method_name}', url + '#' + method['anchor'], 'API reference',
+                          f'{text} {qualified}::{method_name}', context or name, 'code'))
+    return rows
+
+
+def _api_batch(batch):
+    root, paths, cache_dir, number, version = batch
+    pages = [(path, (root / path).read_bytes()) for path in paths]
+    if cache_dir is None:
+        return [row for path, source in pages for row in _api_page(path, source)]
+
+    # Paths determine result URLs. Hash bytes as well so restored mtimes and
+    # same-size edits cannot return results from a different build.
+    digest = hashlib.sha256(version)
+    for path, source in pages:
+        digest.update(os.fsencode(path.as_posix()) + b'\0' + hashlib.sha256(source).digest())
+    key = digest.hexdigest()
+    cached = cache_dir / f'{number}.json'
+    record = load_record(cached)
+    if record.get('key') == key and isinstance(record.get('rows'), list):
+        return record['rows']
+    rows = [row for path, source in pages for row in _api_page(path, source)]
+    save_record(cached, {'key': key, 'rows': rows})
+    return rows
+
+
+def build_index(root, docs, games, repository, *, jobs=None, cache_dir=None):
     rows = [
         entry('Ferravex', '/', 'Pages', 'Home Rust 2D 3D low poly game engine', 'Engine overview', 'home'),
         entry('All examples', '/examples/', 'Pages', 'games demos 2D 3D gallery play', f'{len(games)} playable games and labs', 'grid'),
         entry('Documentation', '/docs/', 'Pages', 'guides tutorials getting started architecture', 'Guides and engine systems', 'book'),
         entry('Rust API reference', '/api/ferravex/index.html', 'Pages', 'API crates Rust reference types functions methods', 'Browse the public Rust API', 'code'),
     ]
-    import json
     rows.append(entry('Features', '/features/', 'Pages', 'engine systems physics rendering UI gameplay networking tools', 'What you can build with Ferravex', 'grid'))
     for feature in json.loads((repository / 'website/features.json').read_text(encoding="utf-8")):
         rows.append(entry(feature['title'], f"/features/#{feature['id']}", 'Features', feature['detail']+' '+' '.join(feature['items']), feature['label'], 'file-text'))
@@ -171,39 +230,25 @@ def build_index(root, docs, games, repository):
         rows.append(entry(game['title'], f'/examples/{game["id"]}/', 'Examples',
                           f'{game["description"]} {game["controls"]} {text}',
                           f'{game["dimension"]} · {game["genre"]}', 'grid'))
-    for path in sorted((root / 'api').rglob('*.html')):
-        relative = path.relative_to(root / 'api')
-        if relative.parts[0] in ('src', 'static.files', 'trait.impl', 'type.impl') or path.name in ('all.html', 'help.html', 'settings.html'):
-            continue
-        parser = ContentParser(api=True)
-        parser.feed(path.read_text(encoding="utf-8"))
-        if not parser.title or not parser.has_main:
-            continue
-        # Re-export mirrors have no defining source in this crate. Keep the
-        # facade's real modules (input/audio/assets/camera), rather than dropping
-        # all nested APIs. Private-module redirect stubs have no main content.
-        if len(relative.parts) > 2 and relative.parts[0] in ('ferravex', 'ferravex_engine') and parser.definition_crate != relative.parts[0]:
-            continue
-        title = compact(''.join(parser.title)).removesuffix(' - Rust')
-        name, _, context = title.partition(' in ')
-        url = '/api/' + quote(relative.as_posix(), safe='/._-')
-        if path.name == 'index.html':
-            url = url.removesuffix('index.html')
-        kind = path.name.split('.')[0] if path.name != 'index.html' else 'module'
-        qualified = '::'.join(relative.parts[:-1])
-        if kind != 'module':
-            qualified += '::' + name
-        documentation = ' '.join(parser.docblocks) or parser.description
-        if documentation.startswith('API documentation for the Rust '):
-            documentation = ''
-        text = f'{documentation} {"".join(parser.intro)} {qualified}'
-        # Prefer prose over signatures; metadata still covers undocumented pages.
-        rows.append(entry(name, url, 'API reference', text, f'{context or name} · {kind}', 'code'))
-        for method in parser.methods:
-            method_name = method['anchor'].split('.', 1)[1]
-            text = ' '.join(method['docblocks']) + ' ' + ''.join(method['signature'])
-            rows.append(entry(f'{name}::{method_name}', url + '#' + method['anchor'], 'API reference',
-                              f'{text} {qualified}::{method_name}', context or name, 'code'))
+    api = root / 'api'
+    paths = [p.relative_to(api) for p in sorted(api.rglob('*.html'))
+             if p.relative_to(api).parts[0] not in ('src', 'static.files', 'trait.impl', 'type.impl')
+             and p.name not in ('all.html', 'help.html', 'settings.html')]
+    # Small contiguous batches preserve URL order and bound memory in each worker.
+    batch_size = 32
+    version = hashlib.sha256(Path(__file__).read_bytes() + sys.version.encode()).digest()
+    if cache_dir is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    batches = [(api, paths[i:i + batch_size], cache_dir, i // batch_size, version)
+               for i in range(0, len(paths), batch_size)]
+    workers = min(jobs or min(8, os.cpu_count() or 1), len(batches))
+    if workers > 1:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            for batch in pool.map(_api_batch, batches):
+                rows.extend(batch)
+    else:
+        for batch in batches:
+            rows.extend(_api_batch(batch))
     # Re-exported navigation entries should not appear twice at the same destination.
     return list({row['url']: row for row in rows}.values())
 
@@ -316,8 +361,7 @@ export function searchIndex(rows, query, {section, limit = 8, titleOnly = false}
     const apiTier = symbolTier(row, symbolTerm);
     const match = fuzzyMatch(term, row.title, row.titleNorm);
     const fuzzy = match && match.score >= 0.45 ? match : null;
-    const fullText = words.every(word => row.textNorm.includes(word));
-    if ((!apiTier && !fuzzy && !fullText) || (titleOnly && !apiTier && !fuzzy)) continue;
+    if (!apiTier && !fuzzy && (titleOnly || !words.every(word => row.textNorm.includes(word)))) continue;
     let tier = apiTier;
     if (row.titleNorm === term) tier = Math.max(tier, 6);
     else if (row.titleNorm.startsWith(term)) {
@@ -353,9 +397,9 @@ export function searchIndex(rows, query, {section, limit = 8, titleOnly = false}
 
 function excerpt(text, words, named) {
   if (!text) return '';
-  const lower = normalize(text);
   let start = 0;
   if (!named) {
+    const lower = normalize(text);
     // Prefer a passage containing several terms to the first common word.
     // The work is bounded even for repetitive, very long documentation.
     const significant = words.filter(word => word.length > 2);

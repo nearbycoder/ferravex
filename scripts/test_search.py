@@ -6,6 +6,7 @@ site build. SearchTests additionally checks the parent's existing dist/site.
 """
 import hashlib
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -105,6 +106,27 @@ class CorpusTests(unittest.TestCase):
             self.assertEqual(row['id'], row['url'])
             self.assertTrue(row['url'].startswith('/'))
             self.assertNotIn('must_not_leak', row['text'])
+
+    def test_parallel_cache_tracks_bytes_paths_and_damaged_records(self):
+        cache = self.root / 'cache'
+        for i in range(40):
+            self.write(f'api/test/fn.page{i}.html',
+                       f'<title>Page{i}</title><main id="main-content">original</main>')
+        def index(**options):
+            return build_index(self.root, self.docs, [], self.root, **options)
+
+        initial = index(jobs=1)
+        self.assertEqual(index(cache_dir=cache, jobs=2), initial)
+        self.assertEqual(index(cache_dir=cache, jobs=1), initial)
+        path = self.root / 'api/test/fn.page0.html'
+        times = path.stat()
+        path.write_bytes(path.read_bytes().replace(b'original', b'replaced'))
+        os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))
+        self.assertNotEqual(index(cache_dir=cache, jobs=2), initial)
+        path.rename(path.with_name('fn.moved.html'))
+        (self.root / 'api/test/fn.page39.html').unlink()
+        (cache / '0.json').write_bytes(b'truncated')
+        self.assertEqual(index(cache_dir=cache, jobs=2), index(jobs=1))
 
     def test_api_prose_precedes_intact_signatures_and_qualified_paths(self):
         url = '/api/ferravex_play/camera/struct.Rig3.html'
@@ -388,6 +410,8 @@ class SearchTests(unittest.TestCase):
         self.assertIn('MIT License',(base/'LICENSE').read_text())
         self.assertTrue((self.site/'vendor/qikbar/index.js').is_file())
         self.assertTrue(list((self.site/'vendor/qikbar/chunks').glob('bar-*.js')))
+        for name in ('site-search.js', 'search-dialog.js'):
+            self.assertEqual((self.site / name).read_bytes(), (ROOT / 'website/static' / name).read_bytes())
         api=(self.site/'api/ferravex/index.html').read_text()
         self.assertIn('/site-search.js',api)
         self.assertIn('data-ferravex-api',api)

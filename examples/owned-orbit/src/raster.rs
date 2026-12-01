@@ -2186,10 +2186,12 @@ impl Canvas {
     // -------------------------------------------------------------- shapes
 
     fn tint(&self, color: [u8; 4]) -> [u8; 4] {
-        let shaded = self
-            .look
-            .shade(Color::from_rgba(color[0], color[1], color[2], color[3]))
-            .to_rgba();
+        let shaded = match self.look {
+            Look::Authored => color,
+            look => look
+                .shade(Color::from_rgba(color[0], color[1], color[2], color[3]))
+                .to_rgba(),
+        };
         if self.graded {
             [
                 self.grade[0][shaded[0] as usize],
@@ -2470,5 +2472,33 @@ fn glyph(c: char) -> [u8; 7] {
         ')' => [8, 4, 2, 2, 2, 4, 8],
         '#' => [10, 10, 31, 10, 31, 10, 10],
         _ => [0; 7],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authored_palette_keeps_each_byte_and_still_applies_world_grading() {
+        let mut canvas = Canvas::new();
+        canvas.look = Look::Authored;
+        for v in 0..=u8::MAX {
+            let rgba = [v, !v, v.rotate_left(1), v.rotate_right(1)];
+            let [r, g, b, a] = rgba;
+            let shaded = Look::Authored.shade(Color::from_rgba(r, g, b, a)).to_rgba();
+            canvas.graded = false;
+            assert_eq!(canvas.tint(rgba), shaded);
+            canvas.graded = true;
+            assert_eq!(
+                canvas.tint(rgba),
+                [
+                    canvas.grade[0][shaded[0] as usize],
+                    canvas.grade[1][shaded[1] as usize],
+                    canvas.grade[2][shaded[2] as usize],
+                    shaded[3],
+                ]
+            );
+        }
     }
 }

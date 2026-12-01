@@ -32,7 +32,7 @@ class SiteTests(unittest.TestCase):
         (directory / 'game.wasm').write_bytes(bytes(range(128)))
         (directory / 'game.wasm.gz').write_bytes(gzip.compress(bytes(range(128))))
         (directory / 'empty').mkdir()
-        cls.server = host.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(QuietHandler, directory=str(directory)))
+        cls.server = host.SiteServer(('127.0.0.1', 0), functools.partial(QuietHandler, directory=str(directory)))
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
 
@@ -77,6 +77,29 @@ class SiteTests(unittest.TestCase):
                 self.assertEqual(int(headers['Content-Length']), len(expected))
         for selection in ['128-', '5-2', '-', '0-1,4-5']:
             self.assertEqual(self.request('/game.wasm', {'Range': 'bytes=' + selection})[0], 416)
+
+    def test_mixed_sizes_and_ranges_on_one_connection(self):
+        content = bytes(range(256)) * 1024
+        path = Path(self.temp.name) / 'large.bin'
+        path.write_bytes(content)
+        self.addCleanup(path.unlink)
+        connection = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=5)
+        self.addCleanup(connection.close)
+        connection.connect()
+        sock = connection.sock
+        for method, target, headers, status, body in [
+            ('GET', '/large.bin', {'Range': 'bytes=257-131333'}, 206, content[257:131334]),
+            ('HEAD', '/large.bin', {}, 200, b''),
+            ('GET', '/healthz', {}, 200, b'Ferravex docs healthy\n'),
+            ('GET', '/large.bin', {}, 200, content),
+            ('GET', '/large.bin', {'Range': 'bytes=-17'}, 206, content[-17:]),
+        ]:
+            with self.subTest(method=method, target=target, headers=headers):
+                connection.request(method, target, headers=headers)
+                response = connection.getresponse()
+                self.assertEqual(response.status, status)
+                self.assertEqual(response.read(), body)
+                self.assertIs(connection.sock, sock)
 
     def test_no_listing_or_path_escape(self):
         self.assertEqual(self.request('/empty')[0], 308)

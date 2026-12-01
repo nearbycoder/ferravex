@@ -10,7 +10,7 @@ python3 -B scripts/test_site.py
 python3 scripts/serve-site.py --port 8080
 ```
 
-Open http://127.0.0.1:8080/. The build audits the workspace, compiles all catalog examples for WebAssembly, stages their original hosts and shared runtime, generates first-party Rust API documentation and writes `dist/site`. Web, API and site output are rebuilt from clean directories so stale adapters and loaders cannot survive. No external runtime packages are fetched.
+Open http://127.0.0.1:8080/. The build audits the workspace, compiles the catalog examples for WebAssembly, stages their hosts, generates Rust API documentation and writes `dist/site`. Repeat builds check the staged inputs and published files before reusing them. Use `--no-cache` to regenerate the site and API documentation. To limit parallel work, set `FERRAVEX_BUILD_JOBS` for Cargo and pass `--jobs N` for search indexing and compression.
 
 For content-only changes after a complete local build:
 
@@ -22,7 +22,7 @@ This requires matching game and API artifacts and still runs the dependency audi
 
 ## Hosting configuration
 
-Coolify builds the repository's Dockerfile from `main` after receiving a signed GitHub push webhook. The image builds WebAssembly and API documentation, then serves the generated site with the Python server. It accepts `PORT` and exposes `/healthz`.
+Coolify builds the repository's Dockerfile from `main` after receiving a signed GitHub push webhook. The Dockerfile builds WebAssembly and API documentation in a separate layer so edits under `docs/` or `website/` can reuse those artifacts. The runtime serves the generated site with the Python server, accepts `PORT` and exposes `/healthz`.
 
 Confirm the commit in Coolify, then check `/healthz` and the served game manifest on ferravex.com. Toolchains and container base images are used for hosting. The packaged game runtime retains its first-party dependencies.
 
@@ -57,7 +57,7 @@ Edit the relevant Markdown or crate README. Search, navigation and sitemap pages
 
 `Command K` on macOS or `Control K` on other systems opens Qikbar. The visible header trigger also works on touch devices. The shortcut stays available while an embedded example game has keyboard focus. Search covers whole guides, individual guide headings, every example README, public Rust types/functions and locally defined API methods. Results link directly to their section or symbol. Generated Rustdoc pages include the same site-wide command menu alongside their native API search.
 
-The shared corpus is generated into `search.json` from the current rendered pages and documentation. It loads only when the menu is opened, stays in memory for that page visit, and is searched locally. Source requests are debounced and canceled as the query changes. Failed index loads can be retried without reloading the page.
+The site loads the search dialog and its dependencies on the first search click or keyboard shortcut. The dialog reads `search.json` from the current build and searches it locally for the rest of the visit. Source requests are debounced and canceled as the query changes. Failed index loads can be retried without reloading the page.
 
 `website/static/vendor/qikbar` contains the official Qikbar 0.2.1 ESM distribution and license. No CDN or package installation is needed to build or use the site. To update it, replace the pinned official browser modules and chunks together, preserve the license, refresh the provenance manifest hashes, and run the search/browser checks. See the [dependency policy](../../DEPENDENCIES.md) for its separate website scope.
 

@@ -298,7 +298,7 @@ pub(crate) struct Sink<'a> {
     x: Vec4,
     y: Vec4,
     w: Vec4,
-    /// No lighting and no world palette: colors pass through unchanged.
+    /// No lighting or color grading is needed for these vertices.
     plain: bool,
 }
 
@@ -306,7 +306,7 @@ impl<'a> Sink<'a> {
     pub(crate) fn new(s: &'a mut State) -> Self {
         let start = s.vertices.len() as u32;
         let m = s.matrix;
-        let plain = s.lighting.is_none() && !s.world_colors;
+        let plain = s.lighting.is_none() && s.world_look().is_none();
         Self {
             s,
             start,
@@ -531,42 +531,26 @@ impl Outline {
     /// Filled interior of `ring`, as a fan from the center.
     fn fan(&self, sink: &mut Sink, ring: &Ring, fill: &Fill, alpha: f32) {
         let n = self.points();
-        let center = fade(fill.at(self.center), alpha);
+        let center = sink.project(self.center, fade(fill.at(self.center), alpha));
         sink.reserve(n * 3);
-        let mut prev = n - 1;
+        let mut prev = sink.project(ring.points[n - 1], ring.colors[n - 1]);
         for i in 0..n {
-            sink.tri(
-                self.center,
-                center,
-                ring.points[prev],
-                ring.colors[prev],
-                ring.points[i],
-                ring.colors[i],
-            );
-            prev = i;
+            let next = sink.project(ring.points[i], ring.colors[i]);
+            sink.s.vertices.extend_from_slice(&[center, prev, next]);
+            prev = next;
         }
     }
     /// Strip between two offset rings.
     fn strip(&self, sink: &mut Sink, inner: &Ring, outer: &Ring) {
         let n = self.points();
         sink.reserve(n * 6);
-        let mut prev = n - 1;
+        let mut a = sink.project(inner.points[n - 1], inner.colors[n - 1]);
+        let mut d = sink.project(outer.points[n - 1], outer.colors[n - 1]);
         for i in 0..n {
-            sink.quad(
-                [
-                    inner.points[prev],
-                    inner.points[i],
-                    outer.points[i],
-                    outer.points[prev],
-                ],
-                [
-                    inner.colors[prev],
-                    inner.colors[i],
-                    outer.colors[i],
-                    outer.colors[prev],
-                ],
-            );
-            prev = i;
+            let b = sink.project(inner.points[i], inner.colors[i]);
+            let c = sink.project(outer.points[i], outer.colors[i]);
+            sink.s.vertices.extend_from_slice(&[a, b, d, d, b, c]);
+            (a, d) = (b, c);
         }
     }
 }
@@ -1474,6 +1458,73 @@ pub(crate) mod tests {
 
     fn screen(v: &[f32; 8], w: f32, h: f32) -> Vec2 {
         vec2((v[0] + 1.) * w * 0.5, (1. - v[1]) * h * 0.5)
+    }
+
+    #[test]
+    fn shared_ring_vertices_match_individual_projection_and_shading() {
+        use crate::{Look, Mat4, shaders::LitSettings};
+
+        let rect = Rect::new(-3., 2., 19., 12.);
+        let fill = Fill::vertical(rect, Color::from_hex(0x695de0), Color::from_hex(0xcee554));
+        let outline = Outline::new(rect, 4., 1.).unwrap();
+        let inner = outline.ring(-0.5, &fill, 1.);
+        let outer = outline.ring(0.5, &fill, 0.);
+        let n = outline.points();
+        for (world_colors, look_override, lighting) in [
+            (true, Some(Look::Authored), None),
+            (true, None, None),
+            (false, Some(Look::Ink), None),
+            (true, Some(Look::Authored), Some(LitSettings::default())),
+            (true, Some(Look::Cool), Some(LitSettings::default())),
+        ] {
+            let mut state = State {
+                matrix: Mat4::from_rotation_z(0.36),
+                world_colors,
+                look: Look::Warm,
+                look_override,
+                lighting,
+                ..State::default()
+            };
+            let mut sink = Sink::new(&mut state);
+            let look = look_override.unwrap_or(Look::Warm);
+            assert_eq!(
+                sink.plain,
+                lighting.is_none() && (!world_colors || look == Look::Authored)
+            );
+            let project = |p: Vec2, c: Color| {
+                let c = lighting.map_or(c, |l| l.shade_vertex(p.extend(0.), Vec3::Z, c));
+                let c = if world_colors { look.shade(c) } else { c };
+                let v = sink.x * p.x + sink.y * p.y + sink.w;
+                [v.x, v.y, v.z, v.w, c.r, c.g, c.b, c.a].map(f32::to_bits)
+            };
+            let hub = project(outline.center, fill.at(outline.center));
+            let inner_vertices: Vec<_> = (0..n)
+                .map(|i| project(inner.points[i], inner.colors[i]))
+                .collect();
+            let outer_vertices: Vec<_> = (0..n)
+                .map(|i| project(outer.points[i], outer.colors[i]))
+                .collect();
+            outline.fan(&mut sink, &inner, &fill, 1.);
+            outline.strip(&mut sink, &inner, &outer);
+            let mut expected = Vec::new();
+            for i in 0..n {
+                let prev = (i + n - 1) % n;
+                expected.extend([hub, inner_vertices[prev], inner_vertices[i]]);
+            }
+            for i in 0..n {
+                let prev = (i + n - 1) % n;
+                let (a, b) = (inner_vertices[prev], inner_vertices[i]);
+                let (c, d) = (outer_vertices[i], outer_vertices[prev]);
+                expected.extend([a, b, d, d, b, c]);
+            }
+            assert!(
+                sink.s
+                    .vertices
+                    .iter()
+                    .map(|v| v.map(f32::to_bits))
+                    .eq(expected)
+            );
+        }
     }
 
     fn bounds(vertices: &[[f32; 8]], w: f32, h: f32, opaque: bool) -> [f32; 4] {

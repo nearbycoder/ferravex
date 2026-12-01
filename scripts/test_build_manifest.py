@@ -195,7 +195,6 @@ class BuildTests(BuildFixture):
                 for command in commands:
                     for flag in ("--offline", "--locked", "--lib"):
                         self.assertIn(flag, command)
-                    self.assertEqual(command[command.index("--jobs") + 1], "2")
                     self.assertEqual(command[command.index("--profile") + 1], profile)
                     self.assertEqual(command[command.index("--target-dir") + 1], str(self.root / "target"))
                     self.assertNotIn("--all-features", command)
@@ -208,6 +207,21 @@ class BuildTests(BuildFixture):
                     {"variant": "runtime", "packages": ["alpha-game", "zeta-game"]},
                     {"variant": "authoring", "packages": ["scene-game"]},
                 ])
+
+    def test_build_job_override_and_cargo_default(self):
+        with patch.dict(os.environ, CARGO_BUILD_JOBS="2"):
+            os.environ.pop("FERRAVEX_BUILD_JOBS", None)
+            self.build()
+            self.assertTrue(all("--jobs" not in command for command, _ in self.commands))
+            os.environ["FERRAVEX_BUILD_JOBS"] = "3"
+            self.commands.clear()
+            self.build()
+            for command, _ in self.commands:
+                if command[0] == "cargo":
+                    self.assertEqual(command[command.index("--jobs") + 1], "3")
+            os.environ["FERRAVEX_BUILD_JOBS"] = "0"
+            with self.assertRaisesRegex(ValueError, "positive integer"):
+                self.build()
 
     def test_each_group_is_captured_before_later_cargo_invocations(self):
         def overwrite_runtime(packages):
