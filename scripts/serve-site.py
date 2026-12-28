@@ -11,7 +11,7 @@ class SiteServer(ThreadingHTTPServer):
 
 class Handler(SimpleHTTPRequestHandler):
     protocol_version='HTTP/1.1'
-    extensions_map={**SimpleHTTPRequestHandler.extensions_map,'.wasm':'application/wasm','.js':'text/javascript','.css':'text/css'}
+    extensions_map={**SimpleHTTPRequestHandler.extensions_map,'.wasm':'application/wasm','.js':'text/javascript','.css':'text/css','.webmanifest':'application/manifest+json'}
     # handle_one_request flushes after each response. Small bodies and their
     # headers can share a write without waiting for the client's delayed ACK.
     wbufsize = 16 * 1024

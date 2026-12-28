@@ -1,0 +1,29 @@
+{
+  "id": "/play/picnic-panic/",
+  "name": "Picnic Panic",
+  "short_name": "Picnic Panic",
+  "description": "A raccoon with a to-do list crashes the village picnic: steal the pie, ring the bell, launch the melon.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#1d1a14",
+  "theme_color": "#1d1a14",
+  "icons": [
+    {
+      "src": "icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    },
+    {
+      "src": "icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

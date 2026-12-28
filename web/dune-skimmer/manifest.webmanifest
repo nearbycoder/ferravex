@@ -1,0 +1,29 @@
+{
+  "id": "/play/dune-skimmer/",
+  "name": "Dune Skimmer",
+  "short_name": "Dune Skimmer",
+  "description": "Thread desert gates for boost, skim rocks, nail a rocket start and out-race Dusty the demo bot for gold.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#101a21",
+  "theme_color": "#101a21",
+  "icons": [
+    {
+      "src": "icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    },
+    {
+      "src": "icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "id": "/play/pocket-rally/",
+  "name": "Pocket Rally",
+  "short_name": "Pocket Rally",
+  "description": "Drift a tiny rally car through three farm laps, beat your ghost's splits and try not to upset the ducks.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#101a21",
+  "theme_color": "#101a21",
+  "icons": [
+    {
+      "src": "icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    },
+    {
+      "src": "icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
