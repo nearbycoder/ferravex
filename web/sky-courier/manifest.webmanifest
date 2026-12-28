@@ -1,0 +1,29 @@
+{
+  "id": "/play/sky-courier/",
+  "name": "Sky Courier",
+  "short_name": "Sky Courier",
+  "description": "Thread rings, build tip streaks, hunt hidden golden rings and stick the parcel drop.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#101a21",
+  "theme_color": "#101a21",
+  "icons": [
+    {
+      "src": "icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    },
+    {
+      "src": "icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

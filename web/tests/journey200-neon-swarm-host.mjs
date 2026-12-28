@@ -88,6 +88,7 @@ test('host keeps the catalog route, local boot module, and shared ABI/lifecycle 
   assert.doesNotMatch(hostScript, /ferravex_|WebAssembly|requestAnimationFrame|setInterval|dispatchEvent/, 'local helper does not duplicate ABI, frame scheduling or lifecycle events');
   for (const [, href] of html.matchAll(/\bhref="([^"]+)"/g)) {
     if (href.startsWith('#')) tag(href.slice(1));
+    else if (['manifest.webmanifest', 'apple-touch-icon.png'].includes(href)) assert.ok(statSync(new URL(href, pageUrl)).isFile());
     else {
       assert.equal(href, '../');
       assert.ok(statSync(new URL(`${href}index.html`, pageUrl)).isFile());

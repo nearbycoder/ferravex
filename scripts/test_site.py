@@ -31,6 +31,7 @@ class SiteTests(unittest.TestCase):
         (directory / 'index.html').write_bytes(b'<h1>Ferravex</h1>')
         (directory / 'game.wasm').write_bytes(bytes(range(128)))
         (directory / 'game.wasm.gz').write_bytes(gzip.compress(bytes(range(128))))
+        (directory / 'manifest.webmanifest').write_bytes(b'{}')
         (directory / 'empty').mkdir()
         cls.server = host.SiteServer(('127.0.0.1', 0), functools.partial(QuietHandler, directory=str(directory)))
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
@@ -100,6 +101,32 @@ class SiteTests(unittest.TestCase):
                 self.assertEqual(response.status, status)
                 self.assertEqual(response.read(), body)
                 self.assertIs(connection.sock, sock)
+
+    def test_web_manifest_has_a_json_content_type(self):
+        status, headers, _ = self.request('/manifest.webmanifest')
+        self.assertEqual((status, headers['Content-Type']), (200, 'application/manifest+json'))
+
+    def test_every_game_installs_as_its_own_app(self):
+        icons = set()
+        for game in json.loads((ROOT / 'examples/catalog.json').read_text()):
+            with self.subTest(game=game['id']):
+                folder = ROOT / 'dist/site/play' / game['host']
+                page = (folder / 'index.html').read_text()
+                self.assertIn('<link rel="manifest" href="manifest.webmanifest">', page)
+                self.assertIn('<link rel="apple-touch-icon" href="apple-touch-icon.png">', page)
+                self.assertIn('<meta name="apple-mobile-web-app-capable" content="yes">', page)
+                manifest = json.loads((folder / 'manifest.webmanifest').read_text())
+                self.assertEqual((manifest['name'], manifest['id']), (game['title'], f"/play/{game['host']}/"))
+                self.assertEqual((manifest['start_url'], manifest['scope'], manifest['display']), ('./', './', 'standalone'))
+                self.assertIn('maskable', [icon.get('purpose') for icon in manifest['icons']])
+                sizes = {icon['src']: icon['sizes'] for icon in manifest['icons']}
+                self.assertLessEqual({'192x192', '512x512'}, set(sizes.values()))
+                for name, size in {**sizes, 'apple-touch-icon.png': '180x180'}.items():
+                    data = (folder / name).read_bytes()
+                    self.assertEqual(data[:8], b'\x89PNG\r\n\x1a\n', name)
+                    self.assertEqual('x'.join(str(int.from_bytes(data[at:at + 4], 'big')) for at in (16, 20)), size, name)
+                icons.add((folder / 'icon-512.png').read_bytes())
+        self.assertEqual(len(icons), len(json.loads((ROOT / 'examples/catalog.json').read_text())))
 
     def test_no_listing_or_path_escape(self):
         self.assertEqual(self.request('/empty')[0], 308)

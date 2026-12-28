@@ -32,6 +32,8 @@ Add a first-party workspace crate and a browser host, then record its id, host d
 
 The restored games share `web/runtime.js`; Courtyard and Orbit Breaker keep their specialized hosts. Example pages instantiate only the selected game after Play is pressed. The gallery does not download or run any game module automatically.
 
+Each browser host is also an installable app. Beside its `index.html`, `web/<host>/` holds a `manifest.webmanifest` whose `id` is `/play/<host>/`, 192 and 512 pixel icons, a maskable 512 pixel icon and a 180 pixel `apple-touch-icon.png`. The icons are crops of that game's own stills. The page links the manifest and the Apple icon; copy those tags from an existing host. `python3 -B scripts/test_site.py` checks them for every catalog entry.
+
 ## Gameplay media
 
 The site is built around short gameplay loops and stills recorded from the real browser builds. They are committed under `docs/media/<game-id>/` (`loop.mp4`, `poster.webp`, `still-N.webp` and a `media.json` manifest with alt text), plus `docs/media/post/` for the post-processing comparison. `build-site.py` and the Docker build only copy these files; they never record or encode media.
