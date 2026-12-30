@@ -695,7 +695,7 @@ def assemble(args,cache,previous,manifest):
   if not (assets/game['image']).is_file():raise SystemExit('Missing screenshot: '+game['image'])
  # Committed gameplay loops, posters and stills (see scripts/capture-media.mjs); copied, never generated.
  if MEDIA.is_dir():shutil.copytree(MEDIA,OUT/'media',dirs_exist_ok=True)
- for name in ['site.css','site.js','site-search.js','search-dialog.js','search-index.mjs','search.css','favicon.ico','favicon-16.png','favicon-32.png','apple-touch-icon.png']:shutil.copy2(ROOT/'website/static'/name,OUT/name)
+ for name in ['site.css','site.js','site-search.js','search-dialog.js','search-index.mjs','search.css','favicon.ico','favicon-16.png','favicon-32.png','apple-touch-icon.png','gencade.txt']:shutil.copy2(ROOT/'website/static'/name,OUT/name)
  write(OUT/'search-index.mjs',browser_search_module())
 
  shutil.copytree(ROOT/'website/static/vendor',OUT/'vendor')
